@@ -1,0 +1,135 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "aiooidc"
+version = "0.0.1a0"
+description = "A strict, async OpenID Connect library built on aiohttp"
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+requires-python = ">=3.12"
+authors = [
+    { name = "Josef Zweck", email = "24647999+zweckj@users.noreply.github.com" },
+]
+maintainers = [
+    { name = "Josef Zweck", email = "24647999+zweckj@users.noreply.github.com" },
+]
+keywords = ["openid connect", "oidc", "oauth2", "relying party", "aiohttp", "asyncio"]
+classifiers = [
+    "Development Status :: 1 - Planning",
+    "Framework :: AsyncIO",
+    "Framework :: aiohttp",
+    "Intended Audience :: Developers",
+    "Natural Language :: English",
+    "Programming Language :: Python",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Topic :: Security",
+    "Topic :: System :: Systems Administration :: Authentication/Directory",
+    "Typing :: Typed",
+]
+# Lower bounds only: Home Assistant pins both exactly, and the "lowest" CI job
+# proves the bounds.
+dependencies = ["aiohttp>=3.11", "PyJWT[crypto]>=2.10.1"]
+
+[project.urls]
+Homepage = "https://github.com/zweckj/aiooidc"
+Repository = "https://github.com/zweckj/aiooidc"
+Issues = "https://github.com/zweckj/aiooidc/issues"
+Changelog = "https://github.com/zweckj/aiooidc/releases"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/aiooidc"]
+
+[tool.hatch.build.targets.sdist]
+include = ["src", "tests", "LICENSE", "README.md", "SECURITY.md"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+xfail_strict = true
+filterwarnings = ["error"]
+addopts = [
+    "--strict-markers",
+    "--strict-config",
+    "--cov=aiooidc",
+    "--cov-report=term-missing",
+]
+
+[tool.coverage.run]
+branch = true
+source = ["aiooidc"]
+
+[tool.coverage.report]
+fail_under = 100
+show_missing = true
+exclude_also = ["if TYPE_CHECKING:", "@overload"]
+
+[tool.ty.src]
+include = ["src", "tests"]
+
+[tool.ty.terminal]
+error-on-warning = true
+
+# Rules that ty leaves off by default. Missing annotations are ruff's job (ANN).
+[tool.ty.rules]
+blanket-ignore-comment = "error"
+disjoint-cast = "error"
+missing-direct-dependency = "error"
+missing-override-decorator = "error"
+missing-type-argument = "error"
+non-exhaustive-match = "error"
+possibly-missing-attribute = "error"
+possibly-missing-import = "error"
+possibly-unresolved-reference = "error"
+unsound-assignment = "error"
+unsound-return = "error"
+unsound-yield = "error"
+
+[tool.ruff]
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["ALL"]
+ignore = [
+    "D203",   # conflicts with D211
+    "D213",   # conflicts with D212
+    "COM812", # conflicts with the formatter
+    "ISC001", # conflicts with the formatter
+    "CPY",    # the license is declared once, in the package metadata
+    # The style of the Home Assistant code this library is extracted from.
+    "ANN401",  # Any is the honest type of a JSON value
+    "EM",      # exception messages are written inline
+    "PLR0913", # keyword-only configuration takes many arguments
+    "PLR2004", # HTTP status codes
+    "TRY003",  # messages say what was wrong with the provider's response
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = [
+    "S101",    # assert is how pytest works
+    "S105",    # test secrets
+    "S106",    # test secrets
+]
+
+[tool.ruff.lint.isort]
+# As in Home Assistant, so code moved from there keeps its import order.
+force-sort-within-sections = true
+combine-as-imports = true
+known-first-party = ["aiooidc"]
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+    "pytest-aiohttp>=1.1.1",
+    "pytest-asyncio>=1.5.0",
+    "pytest-cov>=7.1.0",
+    "ruff>=0.17.8",
+    "ty>=1.5.0",
+]

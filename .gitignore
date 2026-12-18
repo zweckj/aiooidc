@@ -1,3 +1,21 @@
+# Local planning notes
 PLAN-REVIEW.md
 PLAN.md
 SURVEY.md
+
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+
+# Tools
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+.hypothesis/
+.pytest_cache/
+.ruff_cache/
