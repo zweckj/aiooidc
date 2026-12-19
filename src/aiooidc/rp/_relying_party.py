@@ -13,6 +13,7 @@ from aiooidc._core.client_auth import (
     require_client_auth_method,
     select_client_auth_method,
 )
+from aiooidc._core.decoding import string_list
 from aiooidc._core.errors import (
     IdTokenErrorReason,
     OidcAuthorizationResponseError,
@@ -43,13 +44,15 @@ from aiooidc.rp._session import SessionOwner
 
 def _require_strings(values: Collection[str], name: str) -> frozenset[str]:
     """Return an argument of non-empty strings, such as the issuer aliases."""
-    # A bare string would make every one of its characters an entry.
-    if isinstance(values, (str, bytes)):
-        raise OidcConfigurationError(
-            f"{name} must be a collection of strings, not a string"
-        )
-    entries = tuple(values)
-    if not all(isinstance(entry, str) and entry for entry in entries):
+    match values:
+        # A bare string would make every one of its characters an entry.
+        case str() | bytes():
+            raise OidcConfigurationError(
+                f"{name} must be a collection of strings, not a string"
+            )
+        case _:
+            entries = string_list(list(values))
+    if entries is None or not all(entries):
         raise OidcConfigurationError(f"{name} must be non-empty strings")
     return frozenset(entries)
 
@@ -291,14 +294,16 @@ class RelyingParty(SessionOwner):
             endpoint="userinfo",
             policy=self._policy,
         )
-        if not isinstance(body, dict) or not isinstance(body.get("sub"), str):
-            raise OidcError("Userinfo response is invalid: sub must be a string")
-        if body["sub"] != subject:
-            raise OidcIdTokenError(
-                "Userinfo response describes a different subject",
-                reason=IdTokenErrorReason.USERINFO_SUBJECT_MISMATCH,
-            )
-        return body
+        match body:
+            case {"sub": str(sub)} if sub == subject:
+                return body
+            case {"sub": str()}:
+                raise OidcIdTokenError(
+                    "Userinfo response describes a different subject",
+                    reason=IdTokenErrorReason.USERINFO_SUBJECT_MISMATCH,
+                )
+            case _:
+                raise OidcError("Userinfo response is invalid: sub must be a string")
 
     async def revoke(
         self,

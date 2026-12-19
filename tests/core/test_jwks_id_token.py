@@ -1,14 +1,16 @@
 """Key sets and ID token checks without I/O."""
 
 import base64
+from datetime import datetime, tzinfo
 import json
 import logging
 import time
-from typing import Any
+from typing import Any, Self, override
 
 import jwt
 import pytest
 
+from aiooidc._core import id_token
 from aiooidc._core.id_token import accepted_algorithms, read_header, verify_id_token
 from aiooidc._core.jwks import SigningKey, check_key_use, parse_key_set, select_key
 from aiooidc._core.policy import SigningAlgorithm
@@ -16,6 +18,7 @@ from aiooidc.rp import IdTokenErrorReason, OidcIdTokenError
 from tests.tokens import (
     CLIENT_ID,
     KEY_ID,
+    SUBJECT,
     id_token_claims,
     jwk,
     make_id_token,
@@ -326,3 +329,178 @@ def test_a_forged_token_is_an_invalid_signature_before_its_claims() -> None:
         _verify(token, _key(jwk()))
 
     assert err.value.reason is IdTokenErrorReason.INVALID_SIGNATURE
+
+
+# An instant clear of the real clock, so the claims around it are fixed.
+_FROZEN = 2_000_000_000
+_LEEWAY = 30
+
+
+class _FrozenDatetime(datetime):
+    """A datetime whose now() is the frozen instant."""
+
+    @classmethod
+    @override
+    def now(cls, tz: tzinfo | None = None) -> Self:
+        """Return the frozen instant."""
+        return cls.fromtimestamp(_FROZEN, tz)
+
+
+@pytest.fixture
+def frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Freeze the clock the time claims are checked against.
+
+    PyJWT's clock is frozen as well, so the outcome does not depend on which
+    of the two compares the time claims.
+    """
+    monkeypatch.setattr(jwt.api_jwt, "datetime", _FrozenDatetime)
+    monkeypatch.setattr(id_token, "datetime", _FrozenDatetime)
+
+
+def _frozen_token(**members: str | None) -> str:
+    """Return a token valid at the frozen instant, with members as raw JSON.
+
+    A member set to None is left out.
+    """
+    claims = {
+        "iss": ISSUER,
+        "sub": SUBJECT,
+        "aud": CLIENT_ID,
+        "exp": _FROZEN + 3600,
+        "iat": _FROZEN,
+    }
+    raw = {name: json.dumps(value) for name, value in claims.items()} | members
+    body = ", ".join(
+        f"{json.dumps(name)}: {value}"
+        for name, value in raw.items()
+        if value is not None
+    )
+    return sign_raw({"alg": "RS256", "kid": KEY_ID}, ("{" + body + "}").encode())
+
+
+@pytest.mark.usefixtures("frozen_clock")
+@pytest.mark.parametrize(
+    ("name", "value", "leeway", "reason"),
+    [
+        # exp is refused from exp + leeway on, as in PyJWT: exp <= now - leeway.
+        ("exp", _FROZEN - _LEEWAY + 1, _LEEWAY, None),
+        ("exp", _FROZEN - _LEEWAY, _LEEWAY, IdTokenErrorReason.EXPIRED),
+        ("exp", _FROZEN - _LEEWAY - 1, _LEEWAY, IdTokenErrorReason.EXPIRED),
+        ("exp", _FROZEN + 1, 0, None),
+        ("exp", _FROZEN, 0, IdTokenErrorReason.EXPIRED),
+        ("exp", _FROZEN, 0.5, None),
+        ("exp", _FROZEN - 1, 0.5, IdTokenErrorReason.EXPIRED),
+        # A fraction is cut off before the comparison, not rounded.
+        ("exp", _FROZEN - _LEEWAY + 0.9, _LEEWAY, IdTokenErrorReason.EXPIRED),
+        # nbf and iat are refused only after now + leeway: value > now + leeway.
+        ("nbf", _FROZEN + _LEEWAY - 1, _LEEWAY, None),
+        ("nbf", _FROZEN + _LEEWAY, _LEEWAY, None),
+        ("nbf", _FROZEN + _LEEWAY + 1, _LEEWAY, IdTokenErrorReason.NOT_YET_VALID),
+        ("nbf", _FROZEN, 0, None),
+        ("nbf", _FROZEN + 1, 0, IdTokenErrorReason.NOT_YET_VALID),
+        ("nbf", _FROZEN + 1, 0.5, IdTokenErrorReason.NOT_YET_VALID),
+        ("nbf", _FROZEN + _LEEWAY + 0.9, _LEEWAY, None),
+        ("iat", _FROZEN + _LEEWAY - 1, _LEEWAY, None),
+        ("iat", _FROZEN + _LEEWAY, _LEEWAY, None),
+        ("iat", _FROZEN + _LEEWAY + 1, _LEEWAY, IdTokenErrorReason.NOT_YET_VALID),
+        ("iat", _FROZEN, 0, None),
+        ("iat", _FROZEN + 1, 0, IdTokenErrorReason.NOT_YET_VALID),
+        ("iat", _FROZEN + 1, 0.5, IdTokenErrorReason.NOT_YET_VALID),
+        ("iat", _FROZEN + _LEEWAY + 0.9, _LEEWAY, None),
+    ],
+)
+def test_time_claim_boundaries(
+    name: str, value: float, leeway: float, reason: IdTokenErrorReason | None
+) -> None:
+    """Test where exp, nbf and iat start to refuse a token, leeway included."""
+    token = _frozen_token(**{name: json.dumps(value)})
+
+    if reason is None:
+        assert _verify(token, _key(jwk()), leeway=leeway)[name] == value
+        return
+    with pytest.raises(OidcIdTokenError) as err:
+        _verify(token, _key(jwk()), leeway=leeway)
+    assert err.value.reason is reason
+
+
+_PAST = json.dumps(_FROZEN - 3600)
+_FUTURE = json.dumps(_FROZEN + 3600)
+
+
+@pytest.mark.usefixtures("frozen_clock")
+@pytest.mark.parametrize(
+    ("members", "reason"),
+    [
+        # The types of the time claims come first, then the required claims.
+        ({"exp": '"soon"', "sub": None}, IdTokenErrorReason.INVALID),
+        ({"nbf": "true", "aud": None}, IdTokenErrorReason.INVALID),
+        ({"iat": "[1]", "iss": None}, IdTokenErrorReason.INVALID),
+        ({"exp": "Infinity", "sub": None}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"nbf": "null", "sub": None}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"exp": None, "iat": None}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"exp": "null"}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"sub": "null"}, IdTokenErrorReason.MISSING_CLAIM),
+        # Then iat, nbf and exp, in that order.
+        ({"iat": _FUTURE, "exp": "NaN"}, IdTokenErrorReason.NOT_YET_VALID),
+        ({"iat": "NaN", "exp": _PAST}, IdTokenErrorReason.INVALID),
+        ({"iat": "Infinity"}, IdTokenErrorReason.INVALID),
+        ({"iat": "-Infinity"}, IdTokenErrorReason.INVALID),
+        ({"nbf": _FUTURE, "exp": _PAST}, IdTokenErrorReason.NOT_YET_VALID),
+        ({"nbf": "null", "iat": _FUTURE}, IdTokenErrorReason.NOT_YET_VALID),
+        ({"nbf": "null", "exp": _PAST}, IdTokenErrorReason.INVALID),
+        ({"nbf": "NaN"}, IdTokenErrorReason.INVALID),
+        ({"exp": "NaN"}, IdTokenErrorReason.INVALID),
+        ({"exp": "-Infinity"}, IdTokenErrorReason.INVALID),
+        ({"iat": "1" + "0" * 400}, IdTokenErrorReason.NOT_YET_VALID),
+        ({"exp": "-" + "1" * 400}, IdTokenErrorReason.EXPIRED),
+        # Then the audience: present, a string or a list of strings, naming us.
+        ({"exp": _PAST, "aud": '"other"'}, IdTokenErrorReason.EXPIRED),
+        ({"iat": _FUTURE, "aud": "[]"}, IdTokenErrorReason.NOT_YET_VALID),
+        ({"aud": '""'}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"aud": "[]"}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"aud": "{}"}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"aud": "0"}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"aud": "false"}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"aud": "1"}, IdTokenErrorReason.INVALID_AUDIENCE),
+        ({"aud": "true"}, IdTokenErrorReason.INVALID_AUDIENCE),
+        ({"aud": '{"a": 1}'}, IdTokenErrorReason.INVALID_AUDIENCE),
+        ({"aud": '["other"]'}, IdTokenErrorReason.INVALID_AUDIENCE),
+        ({"aud": f'["{CLIENT_ID}", 1]'}, IdTokenErrorReason.INVALID_AUDIENCE),
+        ({"aud": f'["{CLIENT_ID}", null]'}, IdTokenErrorReason.INVALID_AUDIENCE),
+        ({"aud": '"other"', "sub": "5"}, IdTokenErrorReason.INVALID_AUDIENCE),
+        ({"aud": '"other"', "sub": '""'}, IdTokenErrorReason.INVALID_AUDIENCE),
+        # Then sub and jti must be strings when present.
+        ({"sub": "5"}, IdTokenErrorReason.INVALID),
+        ({"sub": "[]"}, IdTokenErrorReason.INVALID),
+        ({"sub": "false"}, IdTokenErrorReason.INVALID),
+        ({"jti": "1"}, IdTokenErrorReason.INVALID),
+        ({"jti": "null"}, IdTokenErrorReason.INVALID),
+        ({"sub": '""', "jti": "1"}, IdTokenErrorReason.INVALID),
+        ({"iss": "[1]", "jti": "1"}, IdTokenErrorReason.INVALID),
+        ({"jti": '"an-id"', "sub": '""'}, IdTokenErrorReason.MISSING_CLAIM),
+    ],
+)
+def test_claim_rules_apply_in_order(
+    members: dict[str, str | None], reason: IdTokenErrorReason
+) -> None:
+    """Test which reason a token that breaks several rules ends with."""
+    with pytest.raises(OidcIdTokenError) as err:
+        _verify(_frozen_token(**members), _key(jwk()))
+
+    assert err.value.reason is reason
+
+
+@pytest.mark.usefixtures("frozen_clock")
+@pytest.mark.parametrize(
+    "members",
+    [
+        {"jti": '"an-id"'},
+        {"aud": f'["{CLIENT_ID}"]'},
+        {"exp": "1" + "0" * 400},
+        {"nbf": json.dumps(_FROZEN - 10.5)},
+    ],
+    ids=["jti", "aud-list", "huge-exp", "nbf-fraction"],
+)
+def test_claims_that_pass(members: dict[str, str | None]) -> None:
+    """Test claims PyJWT accepts are accepted."""
+    assert _verify(_frozen_token(**members), _key(jwk()))["sub"] == SUBJECT

@@ -36,51 +36,62 @@ class TokenResponse:
     refresh_token: str | None = field(default=None, repr=False)
 
 
+def _string(value: Any) -> str | None:
+    """Return a JSON value when it is a string, else None."""
+    match value:
+        case str():
+            return value
+        case _:
+            return None
+
+
 def _string_member(body: Any, name: str) -> str | None:
     """Return a member of a JSON object body when it is a string."""
-    if isinstance(body, dict) and isinstance(value := body.get(name), str):
-        return value
-    return None
+    match body:
+        case dict():
+            return _string(body.get(name))
+        case _:
+            return None
+
+
+def _invalid(problem: str, details: dict[str, Any]) -> OidcTokenError:
+    """Return the error for a successful response that breaks a rule."""
+    return OidcTokenError(f"Token endpoint response is invalid: {problem}", **details)
+
+
+def _optional_token(
+    body: dict[str, Any], name: str, details: dict[str, Any]
+) -> str | None:
+    """Return a token of the response that may be absent, null or a string."""
+    match body.get(name):
+        case None | str() as value:
+            return value
+        case _:
+            raise _invalid(f"{name} must be a string", details)
 
 
 def _parse_token_response(
     body: Any, details: dict[str, Any], *, require_id_token: bool
 ) -> TokenResponse:
     """Return the tokens of a successful response, or raise naming the field."""
-    if not isinstance(body, dict):
-        raise OidcTokenError(
-            "Token endpoint response is invalid: not a JSON object", **details
-        )
-    access_token = body.get("access_token")
-    if not isinstance(access_token, str):
-        raise OidcTokenError(
-            "Token endpoint response is invalid: access_token must be a string",
-            **details,
-        )
-    # Sent to userinfo as a bearer, so any other token type is refused.
-    token_type = body.get("token_type")
-    if not isinstance(token_type, str) or token_type.lower() != "bearer":
-        raise OidcTokenError(
-            "Token endpoint response is invalid: token_type must be bearer",
-            **details,
-        )
-    tokens: dict[str, str | None] = {}
-    for name in ("id_token", "refresh_token"):
-        value = body.get(name)
-        if value is not None and not isinstance(value, str):
-            raise OidcTokenError(
-                f"Token endpoint response is invalid: {name} must be a string",
-                **details,
-            )
-        tokens[name] = value
-    if require_id_token and tokens["id_token"] is None:
-        raise OidcTokenError(
-            "Token endpoint response is invalid: id_token is required", **details
-        )
+    match body:
+        # Sent to userinfo as a bearer, so any other token type is refused.
+        case {"access_token": str(access_token), "token_type": str(token_type)} if (
+            token_type.lower() == "bearer"
+        ):
+            pass
+        case {"access_token": str()}:
+            raise _invalid("token_type must be bearer", details)
+        case dict():
+            raise _invalid("access_token must be a string", details)
+        case _:
+            raise _invalid("not a JSON object", details)
+    id_token = _optional_token(body, "id_token", details)
+    refresh_token = _optional_token(body, "refresh_token", details)
+    if require_id_token and id_token is None:
+        raise _invalid("id_token is required", details)
     return TokenResponse(
-        access_token=access_token,
-        id_token=tokens["id_token"],
-        refresh_token=tokens["refresh_token"],
+        access_token=access_token, id_token=id_token, refresh_token=refresh_token
     )
 
 

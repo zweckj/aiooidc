@@ -52,6 +52,7 @@ def test_parsed() -> None:
         token_endpoint_auth_methods_supported=("client_secret_post",),
         revocation_endpoint_auth_methods_supported=("client_secret_basic",),
         scopes_supported=("openid", "email"),
+        code_challenge_methods_supported=("plain", "S256"),
         authorization_response_iss_parameter_supported=True,
     )
 
@@ -73,6 +74,7 @@ def test_minimal() -> None:
     assert metadata.token_endpoint_auth_methods_supported == ()
     assert metadata.revocation_endpoint_auth_methods_supported == ()
     assert metadata.scopes_supported == ()
+    assert metadata.code_challenge_methods_supported == ()
     assert metadata.authorization_response_iss_parameter_supported is False
 
 

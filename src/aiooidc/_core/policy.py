@@ -101,6 +101,20 @@ def _signing_algorithm(name: object) -> SigningAlgorithm | None:
         return None
 
 
+def _is_number(value: object, *, integer: bool) -> bool:
+    """Return if a value is an int, or unless integer is set a float."""
+    match value:
+        # bool is an int subclass, but True is not a number of seconds.
+        case bool():
+            return False
+        case int():
+            return True
+        case float():
+            return not integer
+        case _:
+            return False
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class Policy:
     """The tunables of the relying party.
@@ -155,10 +169,7 @@ class Policy:
         for name, (low, high) in _BOUNDS.items():
             value = getattr(self, name)
             integer = name == "max_response_bytes"
-            # bool is an int subclass, but True is not a number of seconds.
-            if isinstance(value, bool) or not isinstance(
-                value, int if integer else (int, float)
-            ):
+            if not _is_number(value, integer=integer):
                 kind = "an integer" if integer else "a number"
                 raise OidcConfigurationError(f"{name} must be {kind}")
             if not low <= value <= high:

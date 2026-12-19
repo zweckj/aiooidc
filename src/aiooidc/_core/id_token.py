@@ -1,14 +1,14 @@
 """ID token verification, given the provider metadata and the signing key."""
 
 import base64
-from collections.abc import Collection, Mapping
+from collections.abc import Collection
+from datetime import UTC, datetime
 import logging
-from types import MappingProxyType
-from typing import Any, Final
+from typing import Any
 
 import jwt
 
-from aiooidc._core.decoding import require_strict_json
+from aiooidc._core.decoding import require_strict_json, string_list
 from aiooidc._core.errors import (
     IdTokenErrorReason,
     OidcIdTokenError,
@@ -29,36 +29,11 @@ _LOGGER = logging.getLogger(__name__)
 # reports the same tokens as InvalidTokenError.
 _MALFORMED_TOKEN_ERRORS = (ValueError, TypeError, OverflowError, RecursionError)
 
-# PyJWT exception class to reason, looked up along the class's MRO so the
-# most specific class wins; any other InvalidTokenError is invalid.
-_REASONS: Final[Mapping[type[object], IdTokenErrorReason]] = MappingProxyType(
-    {
-        jwt.InvalidSignatureError: IdTokenErrorReason.INVALID_SIGNATURE,
-        # Raised instead of InvalidSignatureError by newer PyJWT for a key
-        # whose declared algorithm differs from the header.
-        jwt.InvalidAlgorithmError: IdTokenErrorReason.INVALID_SIGNATURE,
-        jwt.ExpiredSignatureError: IdTokenErrorReason.EXPIRED,
-        jwt.ImmatureSignatureError: IdTokenErrorReason.NOT_YET_VALID,
-        jwt.InvalidAudienceError: IdTokenErrorReason.INVALID_AUDIENCE,
-        jwt.MissingRequiredClaimError: IdTokenErrorReason.MISSING_CLAIM,
-    }
-)
-
-# Verify the signature and decode the payload, but leave every claim alone.
-_SIGNATURE_ONLY: Final[Mapping[str, Any]] = MappingProxyType(
-    {
-        "verify_exp": False,
-        "verify_iat": False,
-        "verify_nbf": False,
-        "verify_aud": False,
-        "verify_iss": False,
-        "verify_sub": False,
-        "verify_jti": False,
-    }
-)
-
 # RFC 7519 sections 4.1.4 to 4.1.6: NumericDate values.
 _TIME_CLAIMS = ("exp", "iat", "nbf")
+
+# A claim that is null counts as missing.
+_REQUIRED_CLAIMS = ("exp", "iat", "iss", "aud", "sub")
 
 
 def accepted_algorithms(
@@ -76,7 +51,11 @@ def accepted_algorithms(
 
 def is_issuer(value: object, issuer: str, aliases: frozenset[str]) -> bool:
     """Return if an iss value names this provider, or one of its aliases."""
-    return isinstance(value, str) and (value == issuer or value in aliases)
+    match value:
+        case str() if value == issuer or value in aliases:
+            return True
+        case _:
+            return False
 
 
 def read_header(
@@ -102,13 +81,14 @@ def read_header(
 
     # The header is attacker-controlled: alg may be a list or an object, so
     # its type is checked before it is looked up anywhere.
-    algorithm = header.get("alg")
-    if not isinstance(algorithm, str) or algorithm not in accepted:
-        raise OidcIdTokenError(
-            f"ID token uses unaccepted algorithm {algorithm!r}",
-            reason=IdTokenErrorReason.ALGORITHM_NOT_ACCEPTED,
-        )
-    return SigningAlgorithm(algorithm), header.get("kid")
+    match header.get("alg"):
+        case str(algorithm) if algorithm in accepted:
+            return SigningAlgorithm(algorithm), header.get("kid")
+        case algorithm:
+            raise OidcIdTokenError(
+                f"ID token uses unaccepted algorithm {algorithm!r}",
+                reason=IdTokenErrorReason.ALGORITHM_NOT_ACCEPTED,
+            )
 
 
 def _compute_at_hash(access_token: str, algorithm: str) -> str | None:
@@ -150,7 +130,10 @@ def _verify_at_hash(
 
 
 def _check_claims(claims: dict[str, Any]) -> None:
-    """Hold the claims to the strict JSON rules and require a non-empty subject."""
+    """Hold the claims to the strict JSON rules and require a non-empty subject.
+
+    The subject is a string by now.
+    """
     # PyJWT decodes leniently: a lone surrogate or NaN would crash later.
     try:
         require_strict_json(claims)
@@ -158,8 +141,7 @@ def _check_claims(claims: dict[str, Any]) -> None:
         raise OidcIdTokenError(
             "ID token claims are not strict JSON", reason=IdTokenErrorReason.INVALID
         ) from err
-    sub = claims["sub"]
-    if not isinstance(sub, str) or not sub:
+    if not claims["sub"]:
         raise OidcIdTokenError(
             "ID token has an empty subject", reason=IdTokenErrorReason.MISSING_CLAIM
         )
@@ -180,12 +162,95 @@ def _is_number_or_null(value: Any) -> bool:
 def _check_time_claims(claims: dict[str, Any]) -> None:
     """Require exp, iat and nbf, when they have a value, to be JSON numbers.
 
-    PyJWT reads them with int(), which takes a digit string and a bool; one
-    that is null is left to PyJWT, which reports exp and iat as missing.
+    They are read with int(), which takes a digit string and a bool. One that
+    is null is left to the next checks: exp and iat are missing, nbf invalid.
     """
     for name in _TIME_CLAIMS:
         if not _is_number_or_null(claims.get(name)):
             raise OidcIdTokenError(f"ID token claim {name} is not a number")
+
+
+def _require_claims(claims: dict[str, Any]) -> None:
+    """Require the claims every ID token has; one that is null is missing."""
+    for name in _REQUIRED_CLAIMS:
+        if claims.get(name) is None:
+            raise OidcIdTokenError(
+                f"ID token is missing the {name} claim",
+                reason=IdTokenErrorReason.MISSING_CLAIM,
+            )
+
+
+def _seconds(claims: dict[str, Any], name: str) -> int:
+    """Return a time claim in whole seconds, its fraction cut off as PyJWT does.
+
+    A null nbf, NaN and the infinities are typed as numbers but are no time.
+    """
+    try:
+        return int(claims[name])
+    except (TypeError, ValueError, OverflowError) as err:
+        raise OidcIdTokenError(f"ID token claim {name} is not a time") from err
+
+
+def _check_times(claims: dict[str, Any], leeway: float) -> None:
+    """Refuse a token issued or valid only in the future, or expired.
+
+    The comparisons are PyJWT's, in its order: iat and nbf may be up to the
+    leeway ahead of now, and exp is refused from exp + leeway on.
+    """
+    now = datetime.now(tz=UTC).timestamp()
+    if _seconds(claims, "iat") > now + leeway:
+        raise OidcIdTokenError(
+            "ID token is not yet valid (iat)",
+            reason=IdTokenErrorReason.NOT_YET_VALID,
+        )
+    if "nbf" in claims and _seconds(claims, "nbf") > now + leeway:
+        raise OidcIdTokenError(
+            "ID token is not yet valid (nbf)",
+            reason=IdTokenErrorReason.NOT_YET_VALID,
+        )
+    if _seconds(claims, "exp") <= now - leeway:
+        raise OidcIdTokenError(
+            "ID token has expired", reason=IdTokenErrorReason.EXPIRED
+        )
+
+
+def _require_client_audience(audience: Any, client_id: str) -> None:
+    """Require the audience to name this client, as PyJWT checks it.
+
+    An empty audience is missing. Any other has to be a string or a list of
+    strings, and one of them the client.
+    """
+    if not audience:
+        raise OidcIdTokenError(
+            "ID token has an empty audience", reason=IdTokenErrorReason.MISSING_CLAIM
+        )
+    match audience:
+        case str():
+            names_client = audience == client_id
+        case _:
+            names_client = client_id in (string_list(audience) or ())
+    if not names_client:
+        raise OidcIdTokenError(
+            "ID token audience does not name this client",
+            reason=IdTokenErrorReason.INVALID_AUDIENCE,
+        )
+
+
+def _check_identifiers(claims: dict[str, Any]) -> None:
+    """Require sub, and jti when present, to be strings, as PyJWT does.
+
+    A jti that is null is present, so it is refused.
+    """
+    match claims:
+        case {"sub": str(), "jti": str()}:
+            return
+        case {"sub": str(), "jti": _}:
+            name = "jti"
+        case {"sub": str()}:
+            return
+        case _:
+            name = "sub"
+    raise OidcIdTokenError(f"ID token claim {name} is not a string")
 
 
 def _check_key(key: SigningKey, algorithm: SigningAlgorithm) -> None:
@@ -219,18 +284,36 @@ def _check_key(key: SigningKey, algorithm: SigningAlgorithm) -> None:
         )
 
 
-def _decode(id_token: str, key: Any, **kwargs: Any) -> dict[str, Any]:
-    """Return the claims PyJWT decodes, mapping its exceptions to a reason."""
+def _decode(
+    id_token: str, key: Any, accepted: list[SigningAlgorithm]
+) -> dict[str, Any]:
+    """Verify the signature and return the claims, mapping PyJWT's exceptions."""
     try:
-        return jwt.decode(id_token, key, **kwargs)
-    except jwt.InvalidTokenError as err:
-        reason = next(
-            (_REASONS[cls] for cls in type(err).__mro__ if cls in _REASONS),
-            IdTokenErrorReason.INVALID,
+        # Verify the signature and decode the payload, but leave every claim
+        # alone: verify_id_token checks them.
+        return jwt.decode(
+            id_token,
+            key,
+            algorithms=accepted,
+            options={
+                "verify_exp": False,
+                "verify_iat": False,
+                "verify_nbf": False,
+                "verify_aud": False,
+                "verify_iss": False,
+                "verify_sub": False,
+                "verify_jti": False,
+            },
         )
+    # Newer PyJWT raises InvalidAlgorithmError instead of InvalidSignatureError
+    # for a key whose declared algorithm differs from the header.
+    except (jwt.InvalidSignatureError, jwt.InvalidAlgorithmError) as err:
         raise OidcIdTokenError(
-            f"ID token rejected: {str(err)!r}", reason=reason
+            f"ID token rejected: {str(err)!r}",
+            reason=IdTokenErrorReason.INVALID_SIGNATURE,
         ) from err
+    except jwt.InvalidTokenError as err:
+        raise OidcIdTokenError(f"ID token rejected: {str(err)!r}") from err
     except jwt.PyJWTError as err:
         # Such as InvalidKeyError, which is no InvalidTokenError.
         raise OidcIdTokenError(f"ID token rejected: {str(err)!r}") from err
@@ -252,7 +335,7 @@ def _check_audience(
 ) -> None:
     """Refuse an audience besides the client that is not trusted.
 
-    PyJWT has checked that the audience includes the client and holds only
+    The audience has been checked to include the client and hold only
     strings; the shape is checked again before any lookup all the same.
     """
     match audience:
@@ -295,25 +378,15 @@ def verify_id_token(
     # does not would get a key-type default that rejects valid RS384/RS512.
     verifying_key: Any = key.jwk if key.raw.get("alg") else key.jwk.key
 
-    # The time claims are typed before PyJWT reads them, so the signature is
-    # verified twice: once alone, then with every claim.
-    _check_time_claims(
-        _decode(
-            id_token, verifying_key, algorithms=accepted, options=dict(_SIGNATURE_ONLY)
-        )
-    )
-    claims = _decode(
-        id_token,
-        verifying_key,
-        algorithms=accepted,
-        audience=client_id,
-        leeway=leeway,
-        options={
-            "require": ["exp", "iat", "iss", "aud", "sub"],
-            "verify_iss": False,
-        },
-    )
-
+    # The signature is verified once, before any claim is looked at. The
+    # claims are then checked in the order PyJWT would check them, with the
+    # time claims typed first, since int() reads a digit string or a bool.
+    claims = _decode(id_token, verifying_key, accepted)
+    _check_time_claims(claims)
+    _require_claims(claims)
+    _check_times(claims, leeway)
+    _require_client_audience(claims["aud"], client_id)
+    _check_identifiers(claims)
     _check_claims(claims)
 
     if not is_issuer(claims["iss"], issuer, issuer_aliases):
@@ -323,7 +396,7 @@ def verify_id_token(
         )
 
     # With several audiences, azp has to name us so another client's token
-    # cannot be replayed here. PyJWT already checked that aud includes us.
+    # cannot be replayed here. aud is known to include us.
     authorized_party = claims.get("azp")
     if not authorized_party and claims["aud"] not in (client_id, [client_id]):
         raise OidcIdTokenError(
