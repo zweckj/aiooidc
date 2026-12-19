@@ -32,7 +32,7 @@ classifiers = [
     "Topic :: System :: Systems Administration :: Authentication/Directory",
     "Typing :: Typed",
 ]
-# Lower bounds only: Home Assistant pins them exactly, and the "lowest" CI job
+# Lower bounds only, so applications can pin exactly; the "lowest" CI job
 # proves the bounds. aiohttp 3.14.0 is the first that inflates a compressed
 # body in step with the read, so a gzip bomb costs no more than the cap.
 dependencies = [
@@ -109,7 +109,7 @@ ignore = [
     "COM812", # conflicts with the formatter
     "ISC001", # conflicts with the formatter
     "CPY",    # the license is declared once, in the package metadata
-    # The style of the Home Assistant code this library is extracted from.
+    # Deliberate style choices of this code base.
     "ANN401",  # Any is the honest type of a JSON value
     "EM",      # exception messages are written inline
     "PLR0913", # keyword-only configuration takes many arguments
@@ -125,7 +125,7 @@ ignore = [
 ]
 
 [tool.ruff.lint.isort]
-# As in Home Assistant, so code moved from there keeps its import order.
+# `import x` and `from x import y` sorted together by module name.
 force-sort-within-sections = true
 combine-as-imports = true
 known-first-party = ["aiooidc"]

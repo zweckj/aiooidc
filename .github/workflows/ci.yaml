@@ -5,8 +5,8 @@ on:
     branches: [main]
   pull_request:
   schedule:
-    # Nightly, so a new release of a dependency or of Home Assistant's pins
-    # shows up here before it shows up in a sign-in.
+    # Nightly, so a new release of a dependency shows up here before it shows
+    # up in a sign-in.
     - cron: "17 3 * * *"
   workflow_dispatch:
 
@@ -69,10 +69,11 @@ jobs:
       - run: uv sync --resolution lowest-direct
       - run: uv run --no-sync pytest
 
-  home-assistant:
-    name: Test (Home Assistant's pins)
+  newest:
+    name: Test (newest dependencies)
     runs-on: ubuntu-latest
     env:
+      # Resolves again to the newest versions, so the lock file does not apply.
       UV_LOCKED: "0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -81,12 +82,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           python-version: "3.14"
-      - name: Fetch the versions Home Assistant installs
-        run: >
-          curl --fail --silent --show-error --location --output constraints.txt
-          https://raw.githubusercontent.com/home-assistant/core/dev/homeassistant/package_constraints.txt
-      - run: uv venv
-      - run: uv pip install --constraint constraints.txt --group dev --editable .
+      - run: uv sync --upgrade
       - run: uv pip list
       - run: uv run --no-sync pytest
 

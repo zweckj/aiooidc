@@ -1,6 +1,6 @@
 # aiooidc
 
-A strict, async OpenID Connect library on aiohttp. Home Assistant uses it to decide whether a
+A strict, async OpenID Connect library on aiohttp. Applications use it to decide whether a
 sign-in is genuine, so a bug here is an authentication bypass. Prefer refusing to guessing.
 
 The build plan is `PLAN.md` (a local file, not committed). Its first part, sections S1 to S13,
@@ -31,10 +31,12 @@ uv run ty check          # covers src and tests; warnings fail
 ## Rules
 
 - Runtime dependencies are `aiohttp`, `cryptography`, `PyJWT[crypto]` and `yarl`, with lower
-  bounds only. No other runtime dependency and no Home Assistant import.
-- The relying party is extracted from Home Assistant's OIDC client. Its behaviour differs from
-  that client only where a general-purpose library needs it to, and every such difference is
-  agreed with the maintainer before it is made.
+  bounds only. No other runtime dependency.
+- Behaviour is specified in `PLAN.md`: what is accepted or refused, which request is sent, and
+  which error class and `reason` are raised. Any change to it is agreed with the maintainer
+  before it is made.
+- The repository is generic and self-contained: code, tests and docs name no application that
+  uses the library, and point to no section of the local `PLAN.md`.
 - The application passes in the `ClientSession`. The library never creates one, never follows a
   redirect and never reads a response without a size cap.
 - No blocking call in async code.
