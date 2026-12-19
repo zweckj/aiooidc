@@ -3,8 +3,8 @@
 A strict, async OpenID Connect library on aiohttp. Home Assistant uses it to decide whether a
 sign-in is genuine, so a bug here is an authentication bypass. Prefer refusing to guessing.
 
-The build plan is `PLAN.md` (a local file, not committed). Its last section, "Build brief",
-wins over everything above it.
+The build plan is `PLAN.md` (a local file, not committed). Its first part, sections S1 to S13,
+is the specification; the history below it is background.
 
 ## Commands
 
@@ -30,8 +30,11 @@ uv run ty check          # covers src and tests; warnings fail
 
 ## Rules
 
-- Runtime dependencies are `aiohttp` and `PyJWT[crypto]`, with lower bounds only. No other
-  runtime dependency and no Home Assistant import.
+- Runtime dependencies are `aiohttp`, `PyJWT[crypto]` and `yarl`, with lower bounds only. No
+  other runtime dependency and no Home Assistant import.
+- The relying party is extracted from Home Assistant's OIDC client. Its behaviour differs from
+  that client only where a general-purpose library needs it to, and every such difference is
+  agreed with the maintainer before it is made.
 - The application passes in the `ClientSession`. The library never creates one, never follows a
   redirect and never reads a response without a size cap.
 - No blocking call in async code.
@@ -47,4 +50,8 @@ uv run ty check          # covers src and tests; warnings fail
 
 Set `version` in `pyproject.toml`, merge, then publish a GitHub release with the tag
 `v<version>`. The release workflow tests, builds and uploads to PyPI through trusted
-publishing; there is no API token.
+publishing; there is no API token. The maintainer approves each upload in the `pypi`
+environment.
+
+Until the relying party is complete, releases are pre-releases of `0.0.1` (`0.0.1a1`, ...).
+The first full release is `0.0.1`.

@@ -32,9 +32,13 @@ classifiers = [
     "Topic :: System :: Systems Administration :: Authentication/Directory",
     "Typing :: Typed",
 ]
-# Lower bounds only: Home Assistant pins both exactly, and the "lowest" CI job
+# Lower bounds only: Home Assistant pins them exactly, and the "lowest" CI job
 # proves the bounds.
-dependencies = ["aiohttp>=3.11", "PyJWT[crypto]>=2.10.1"]
+dependencies = [
+    "aiohttp>=3.11",
+    "PyJWT[crypto]>=2.10.1",
+    "yarl>=1.17.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/zweckj/aiooidc"
