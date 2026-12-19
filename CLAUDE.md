@@ -30,8 +30,8 @@ uv run ty check          # covers src and tests; warnings fail
 
 ## Rules
 
-- Runtime dependencies are `aiohttp`, `PyJWT[crypto]` and `yarl`, with lower bounds only. No
-  other runtime dependency and no Home Assistant import.
+- Runtime dependencies are `aiohttp`, `cryptography`, `PyJWT[crypto]` and `yarl`, with lower
+  bounds only. No other runtime dependency and no Home Assistant import.
 - The relying party is extracted from Home Assistant's OIDC client. Its behaviour differs from
   that client only where a general-purpose library needs it to, and every such difference is
   agreed with the maintainer before it is made.
@@ -48,10 +48,15 @@ uv run ty check          # covers src and tests; warnings fail
 
 ## Releasing
 
-Set `version` in `pyproject.toml`, merge, then publish a GitHub release with the tag
-`v<version>`. The release workflow tests, builds and uploads to PyPI through trusted
-publishing; there is no API token. The maintainer approves each upload in the `pypi`
-environment.
+Set `version` in `pyproject.toml`, merge, then push the tag `v<version>`. The release
+workflow tests and builds, signs the files with sigstore and attaches them to a draft GitHub
+release. It then waits for the maintainer's approval in the `pypi` environment, uploads to
+PyPI through trusted publishing (there is no API token), and only then publishes the GitHub
+release.
+
+Releases are immutable: once published, the files and the tag of a release can never change,
+and the tag name can never be used again. A run that fails before the PyPI upload can be
+undone by deleting the draft release and the tag.
 
 Until the relying party is complete, releases are pre-releases of `0.0.1` (`0.0.1a1`, ...).
 The first full release is `0.0.1`.

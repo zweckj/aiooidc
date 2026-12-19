@@ -1,11 +1,22 @@
 name: Release
 
-# Publishing a GitHub release for tag vX.Y.Z uploads that version to PyPI.
-# There is no API token: PyPI trusts this workflow in the "pypi" environment
-# (trusted publishing), and the upload carries a provenance attestation.
+# Pushing the tag vX.Y.Z releases that version:
+#
+#   1. test and build;
+#   2. sign the files with sigstore and attach them to a *draft* GitHub release;
+#   3. wait for the maintainer's approval in the "pypi" environment, then upload
+#      to PyPI (trusted publishing: no API token, and the upload carries a
+#      provenance attestation);
+#   4. publish the GitHub release.
+#
+# The repository uses immutable releases: once a release is published, its
+# files and its tag can never change. That is why the signatures are attached
+# while the release is still a draft, and why the release is only published
+# after PyPI has the files. Everything before step 3 can be undone (delete the
+# draft and the tag); the PyPI upload cannot.
 on:
-  release:
-    types: [published]
+  push:
+    tags: ["v*"]
 
 permissions:
   contents: read
@@ -17,6 +28,8 @@ jobs:
   build:
     name: Test and build
     runs-on: ubuntu-latest
+    outputs:
+      prerelease: ${{ steps.version.outputs.prerelease }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -26,14 +39,20 @@ jobs:
           python-version: "3.12"
           enable-cache: false
       - name: Check the tag names the version being built
+        id: version
         env:
-          TAG: ${{ github.event.release.tag_name }}
+          TAG: ${{ github.ref_name }}
         run: |
           version="$(uv version --short)"
           if [ "v${version}" != "${TAG}" ]; then
             echo "::error::Tag ${TAG} does not match version ${version} in pyproject.toml"
             exit 1
           fi
+          # Alpha, beta, release candidate and development versions (PEP 440).
+          case "${version}" in
+            *a* | *b* | *rc* | *dev*) echo "prerelease=true" >> "${GITHUB_OUTPUT}" ;;
+            *) echo "prerelease=false" >> "${GITHUB_OUTPUT}" ;;
+          esac
       - run: uv sync
       - run: uv run ruff check .
       - run: uv run ty check
@@ -45,9 +64,51 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  draft:
+    name: Sign and draft the GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write # create the draft release
+      id-token: write # sign with sigstore as this workflow
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dist
+          path: dist/
+      - name: Sign the files
+        uses: sigstore/gh-action-sigstore-python@790bc6befb9d733738f18d8f895854b453640ec9 # v3.5.0
+        with:
+          inputs: ./dist/*.tar.gz ./dist/*.whl
+          # The action can only attach to a published release, which an
+          # immutable release no longer allows; the next step attaches them.
+          release-signing-artifacts: false
+          verify: true
+          verify-cert-identity: ${{ github.server_url }}/${{ github.workflow_ref }}
+          verify-oidc-issuer: https://token.actions.githubusercontent.com
+      - name: Remove the draft of an earlier attempt
+        run: |
+          if [ "$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
+            gh release delete "${TAG}" --yes
+          fi
+      - name: Create the draft release with the files and their signatures
+        env:
+          PRERELEASE: ${{ needs.build.outputs.prerelease }}
+        run: |
+          gh release create "${TAG}" dist/* \
+            --draft \
+            --verify-tag \
+            --title "${TAG}" \
+            --generate-notes \
+            --prerelease="${PRERELEASE}"
+
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: draft
     runs-on: ubuntu-latest
     environment:
       name: pypi
@@ -55,8 +116,23 @@ jobs:
     permissions:
       id-token: write
     steps:
+      # The artifact as built: the signatures are not uploaded to PyPI.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: dist
           path: dist/
       - uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
+
+  release:
+    name: Publish the GitHub release
+    needs: publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ github.ref_name }}
+    steps:
+      # From here on the release, its files and its tag are immutable.
+      - run: gh release edit "${TAG}" --draft=false
