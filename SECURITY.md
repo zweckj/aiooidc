@@ -16,8 +16,7 @@ Include what you can of:
 - what an attacker gains.
 
 A confirmed vulnerability is fixed in a new release and published as a GitHub security advisory
-that credits you, unless you prefer otherwise. When Home Assistant is affected, the fix is
-coordinated with the Home Assistant security team.
+that credits you, unless you prefer otherwise.
 
 ## Supported versions
 
