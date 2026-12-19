@@ -37,9 +37,15 @@ uv run ty check          # covers src and tests; warnings fail
   before it is made.
 - The repository is generic and self-contained: code, tests and docs name no application that
   uses the library, and point to no section of the local `PLAN.md`.
-- The application passes in the `ClientSession`. The library never creates one, never follows a
-  redirect and never reads a response without a size cap.
+- The application may pass in its `ClientSession`; without one, the library creates its own and
+  closes it in `close()` or on leaving `async with`. The library never closes a session it was
+  given, never follows a redirect and never reads a response without a size cap.
 - No blocking call in async code.
+- Fixed sets of string values are `StrEnum`s, not bare strings or `Literal` types.
+- Avoid `isinstance` where something better exists: separate `except` clauses for exceptions,
+  attributes the object already has (`PyJWK.key_type`, the JWK's `crv`) instead of checking
+  library classes, enum conversion for configured values, and `match` with mapping and class
+  patterns for the shape of untrusted JSON. Untrusted input is still type-checked at runtime.
 - Which condition raises which error class is public API: changing it is a breaking change.
 - Coverage stays at 100% branch. A `# pragma: no cover`, `# ty: ignore[rule]` or `# noqa` needs a
   reason on the same line.
