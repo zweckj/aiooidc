@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aiooidc"
-version = "0.0.1a0"
+version = "0.0.1a1"
 description = "A strict, async OpenID Connect library built on aiohttp"
 readme = "README.md"
 license = "Apache-2.0"
@@ -18,7 +18,7 @@ maintainers = [
 ]
 keywords = ["openid connect", "oidc", "oauth2", "relying party", "aiohttp", "asyncio"]
 classifiers = [
-    "Development Status :: 1 - Planning",
+    "Development Status :: 3 - Alpha",
     "Framework :: AsyncIO",
     "Framework :: aiohttp",
     "Intended Audience :: Developers",
