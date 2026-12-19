@@ -11,6 +11,7 @@ from cryptography.hazmat.primitives.asymmetric import ec, rsa
 import jwt
 import pytest
 
+from aiooidc._core.decoding import MAX_JSON_DEPTH
 from aiooidc.rp import (
     IdTokenErrorReason,
     OidcDiscoveryError,
@@ -892,6 +893,36 @@ HOSTILE_PAYLOADS = {
     "iat-list": b'"iat": [1]',
     "deep": b'"x": ' + b"[" * 100000 + b"]" * 100000,
 }
+
+
+def _signed_with_member(issuer: str, member: bytes) -> str:
+    """Return a signed ID token whose claims carry one extra raw member."""
+    claims = json.dumps(id_token_claims(issuer)).encode()
+    return sign_raw(
+        {"alg": "RS256", "kid": KEY_ID}, claims[:-1] + b", " + member + b"}"
+    )
+
+
+async def test_claims_nested_up_to_the_limit_are_accepted(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test claims nesting MAX_JSON_DEPTH levels, the claims object included, pass."""
+    depth = MAX_JSON_DEPTH - 1
+    token = _signed_with_member(idp.issuer, b'"x": ' + b"[" * depth + b"]" * depth)
+
+    assert (await verify(rp, token))["sub"] == SUBJECT
+
+
+async def test_claims_nested_beyond_the_limit_are_refused(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test one level more than the limit is an invalid token, on any stack size."""
+    depth = MAX_JSON_DEPTH
+    token = _signed_with_member(idp.issuer, b'"x": ' + b"[" * depth + b"]" * depth)
+
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(rp, token)
+    assert err.value.reason is IdTokenErrorReason.INVALID
 
 
 @pytest.mark.parametrize(

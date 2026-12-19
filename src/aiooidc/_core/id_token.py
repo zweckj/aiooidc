@@ -8,7 +8,7 @@ from typing import Any
 
 import jwt
 
-from aiooidc._core.decoding import require_strict_json, string_list
+from aiooidc._core.decoding import require_depth, require_strict_json, string_list
 from aiooidc._core.errors import (
     IdTokenErrorReason,
     OidcIdTokenError,
@@ -145,6 +145,20 @@ def _check_claims(claims: dict[str, Any]) -> None:
         raise OidcIdTokenError(
             "ID token has an empty subject", reason=IdTokenErrorReason.MISSING_CLAIM
         )
+
+
+def _check_depth(claims: dict[str, Any]) -> None:
+    """Refuse claims nested deeper than the limit, right after decoding.
+
+    Where PyJWT's decoder runs out of stack first, the outcome is the same:
+    the token is refused as invalid at the decoding step.
+    """
+    try:
+        require_depth(claims)
+    except ValueError as err:
+        raise OidcIdTokenError(
+            "ID token claims are nested too deeply", reason=IdTokenErrorReason.INVALID
+        ) from err
 
 
 def _is_number_or_null(value: Any) -> bool:
@@ -382,6 +396,7 @@ def verify_id_token(
     # claims are then checked in the order PyJWT would check them, with the
     # time claims typed first, since int() reads a digit string or a bool.
     claims = _decode(id_token, verifying_key, accepted)
+    _check_depth(claims)
     _check_time_claims(claims)
     _require_claims(claims)
     _check_times(claims, leeway)

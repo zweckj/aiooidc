@@ -156,7 +156,8 @@ Each rule links to a test that proves it.
 4. The connection is released on every path. `test_the_connection_is_released_on_every_path`
    in [tests/rp/test_transport.py](tests/rp/test_transport.py).
 5. JSON is decoded strictly: not UTF-8, `NaN`, numbers that overflow, lone surrogates and
-   deep nesting are refused. [tests/core/test_decoding.py](tests/core/test_decoding.py).
+   nesting deeper than 64 levels are refused, the same on every machine.
+   [tests/core/test_decoding.py](tests/core/test_decoding.py).
 6. The discovery document's issuer must equal the configured issuer exactly, trailing
    slash included. `test_discovery_rejects_trailing_slash_issuer_mismatch` in
    [tests/rp/test_discovery.py](tests/rp/test_discovery.py).

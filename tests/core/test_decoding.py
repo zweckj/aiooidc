@@ -4,7 +4,7 @@ from typing import Any
 
 import pytest
 
-from aiooidc._core.decoding import decode_json, require_strict_json
+from aiooidc._core.decoding import MAX_JSON_DEPTH, decode_json, require_strict_json
 
 
 @pytest.mark.parametrize(
@@ -20,7 +20,6 @@ from aiooidc._core.decoding import decode_json, require_strict_json
         pytest.param(b'"\\ud800"', id="lone-high-surrogate"),
         pytest.param(b'{"a": "x\\udc00"}', id="lone-low-surrogate"),
         pytest.param(b'{"\\ud800": 1}', id="lone-surrogate-key"),
-        pytest.param(b"[" * 100_000 + b"]" * 100_000, id="deeply-nested"),
         pytest.param(b"", id="empty"),
         pytest.param(b"{", id="truncated"),
         pytest.param(b"{'a': 1}", id="single-quotes"),
@@ -64,23 +63,54 @@ def test_accepted(body: bytes, value: Any) -> None:
     assert decode_json(body) == value
 
 
-def test_moderate_nesting_is_accepted() -> None:
-    """Test nesting far deeper than any real document still decodes."""
-    value = decode_json(b"[" * 100 + b"]" * 100)
-
-    for _ in range(99):
-        value = value[0]
-    assert value == []
+def _nested(depth: int, opener: bytes = b"[", closer: bytes = b"]") -> bytes:
+    """Return JSON text that nests arrays, or objects, this many levels deep."""
+    if opener == b"[":
+        return opener * depth + closer * depth
+    return b'{"a": ' * (depth - 1) + b"{}" + b"}" * (depth - 1)
 
 
-def test_strict_check_refuses_nesting_too_deep_to_encode() -> None:
-    """Test a decoded value nested beyond the recursion limit is refused."""
+@pytest.mark.parametrize(("opener", "closer"), [(b"[", b"]"), (b"{", b"}")])
+def test_nesting_up_to_the_limit_is_accepted(opener: bytes, closer: bytes) -> None:
+    """Test nesting exactly MAX_JSON_DEPTH levels deep decodes."""
+    decode_json(_nested(MAX_JSON_DEPTH, opener, closer))
+
+
+@pytest.mark.parametrize(("opener", "closer"), [(b"[", b"]"), (b"{", b"}")])
+@pytest.mark.parametrize("depth", [MAX_JSON_DEPTH + 1, 100_000])
+def test_nesting_beyond_the_limit_is_refused(
+    opener: bytes, closer: bytes, depth: int
+) -> None:
+    """Test one level more than the limit is refused, whatever the stack size."""
+    with pytest.raises(ValueError, match="nested more than"):
+        decode_json(_nested(depth, opener, closer))
+
+
+def test_brackets_inside_strings_do_not_count() -> None:
+    """Test brackets in a string, escaped quotes included, are not nesting."""
+    text = '{"a": "' + "[{" * 200 + '\\" ]] ' + '"}'
+    assert decode_json(text.encode())["a"].startswith("[{")
+
+
+def _nested_value(depth: int) -> list[object]:
+    """Return a decoded value that nests lists this many levels deep."""
     value: list[object] = []
-    for _ in range(100_000):
+    for _ in range(depth - 1):
         value = [value]
+    return value
 
-    with pytest.raises(ValueError, match="nested too deeply"):
-        require_strict_json(value)
+
+def test_strict_check_follows_the_limit() -> None:
+    """Test a decoded value is refused one level past the limit, not before."""
+    require_strict_json(_nested_value(MAX_JSON_DEPTH))
+    require_strict_json({"a": _nested_value(MAX_JSON_DEPTH - 1)})
+
+    with pytest.raises(ValueError, match="nested more than"):
+        require_strict_json(_nested_value(MAX_JSON_DEPTH + 1))
+    with pytest.raises(ValueError, match="nested more than"):
+        require_strict_json({"a": _nested_value(MAX_JSON_DEPTH)})
+    with pytest.raises(ValueError, match="nested more than"):
+        require_strict_json(_nested_value(100_000))
 
 
 @pytest.mark.parametrize(
