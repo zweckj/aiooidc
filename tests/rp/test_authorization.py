@@ -29,13 +29,15 @@ RFC_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
 def test_oidc_client_requires_an_https_issuer(session: ClientSession) -> None:
     """Test the client refuses an issuer reached over plain HTTP."""
     with pytest.raises(OidcConfigurationError, match="issuer"):
-        RelyingParty(session, issuer="http://idp.example.com", client_id=CLIENT_ID)
+        RelyingParty(
+            session=session, issuer="http://idp.example.com", client_id=CLIENT_ID
+        )
 
 
 def test_oidc_client_uses_a_given_discovery_url(session: ClientSession) -> None:
     """Test a client may fetch discovery from elsewhere than its issuer."""
     client = RelyingParty(
-        session,
+        session=session,
         issuer=ISSUER,
         client_id=CLIENT_ID,
         discovery_url="https://discovery.example.com/openid-configuration",
@@ -45,7 +47,7 @@ def test_oidc_client_uses_a_given_discovery_url(session: ClientSession) -> None:
 
     with pytest.raises(OidcConfigurationError, match="discovery_url"):
         RelyingParty(
-            session,
+            session=session,
             issuer=ISSUER,
             client_id=CLIENT_ID,
             discovery_url="http://discovery.example.com/openid-configuration",
@@ -93,7 +95,7 @@ async def test_authorization_issuer_refused(
 def test_attributes_keep_what_was_given(session: ClientSession) -> None:
     """Test the read-only attributes keep what was given, and repr hides the secret."""
     client = RelyingParty(
-        session,
+        session=session,
         issuer="HTTPS://Idp.example.com/a",
         client_id=CLIENT_ID,
         client_secret="s3cret",
@@ -108,6 +110,8 @@ def test_attributes_keep_what_was_given(session: ClientSession) -> None:
     )
     assert client.scopes == ("openid", "email")
     assert client.issuer_aliases == frozenset({"idp.example.com"})
+    assert client.trusted_audiences == frozenset()
+    assert client.token_endpoint_auth_method is None
     assert client.policy == Policy()
     assert "s3cret" not in repr(client)
 
@@ -123,7 +127,7 @@ async def test_construction_makes_no_request(
 
 def test_attributes_are_read_only(session: ClientSession) -> None:
     """Test the public attributes cannot be set."""
-    client = RelyingParty(session, issuer=ISSUER, client_id=CLIENT_ID)
+    client = RelyingParty(session=session, issuer=ISSUER, client_id=CLIENT_ID)
 
     with pytest.raises(AttributeError):
         client.issuer = "https://evil.example.com"  # ty: ignore[invalid-assignment]  # the point of the test
@@ -135,7 +139,10 @@ def test_discovery_url_default(
 ) -> None:
     """Test discovery_url defaults to the well-known path when None or empty."""
     client = RelyingParty(
-        session, issuer=f"{ISSUER}/", client_id=CLIENT_ID, discovery_url=discovery_url
+        session=session,
+        issuer=f"{ISSUER}/",
+        client_id=CLIENT_ID,
+        discovery_url=discovery_url,
     )
 
     assert client.discovery_url == f"{ISSUER}/.well-known/openid-configuration"
@@ -160,6 +167,28 @@ def test_discovery_url_default(
             "issuer_aliases",
             id="aliases-a-string",
         ),
+        pytest.param(
+            {"trusted_audiences": ("",)}, "trusted_audiences", id="audience-empty"
+        ),
+        pytest.param(
+            {"trusted_audiences": (1,)}, "trusted_audiences", id="audience-number"
+        ),
+        pytest.param(
+            {"trusted_audiences": "other-client"},
+            "trusted_audiences",
+            id="audiences-a-string",
+        ),
+        pytest.param(
+            {"issuer": "https://idp.example.com?tenant=a"}, "query", id="issuer-query"
+        ),
+        pytest.param(
+            {"issuer": "https://idp.example.com/a/?x"}, "query", id="issuer-path-query"
+        ),
+        pytest.param(
+            {"token_endpoint_auth_method": "private_key_jwt"},
+            "token_endpoint_auth_method",
+            id="auth-method-unknown",
+        ),
     ],
 )
 def test_construction_refuses_bad_arguments(
@@ -169,7 +198,7 @@ def test_construction_refuses_bad_arguments(
     arguments: dict[str, Any] = {"issuer": ISSUER, "client_id": CLIENT_ID} | kwargs
 
     with pytest.raises(OidcConfigurationError, match=match) as err:
-        RelyingParty(session, **arguments)
+        RelyingParty(session=session, **arguments)
 
     assert isinstance(err.value, ValueError)
     assert isinstance(err.value, OidcError)
@@ -178,7 +207,7 @@ def test_construction_refuses_bad_arguments(
 def test_insecure_issuer_allowed_by_policy(session: ClientSession) -> None:
     """Test an http issuer is allowed with insecure transport."""
     client = RelyingParty(
-        session,
+        session=session,
         issuer="http://idp.example.com",
         client_id=CLIENT_ID,
         policy=Policy(allow_insecure_transport=True),
@@ -298,3 +327,38 @@ async def test_authorization_issuer_needs_metadata_when_missing(
 
     with pytest.raises(OidcTransientError):
         await client.verify_authorization_response_issuer(None)
+
+
+def test_trusted_audiences_are_kept(session: ClientSession) -> None:
+    """Test the trusted audiences are kept as a frozenset."""
+    client = RelyingParty(
+        session=session,
+        issuer=ISSUER,
+        client_id=CLIENT_ID,
+        trusted_audiences=["a", "b", "a"],
+    )
+
+    assert client.trusted_audiences == frozenset({"a", "b"})
+
+
+def test_discovery_url_may_have_a_query(session: ClientSession) -> None:
+    """Test only the issuer is refused a query, not the discovery URL."""
+    client = RelyingParty(
+        session=session,
+        issuer=ISSUER,
+        client_id=CLIENT_ID,
+        discovery_url=f"{ISSUER}/.well-known/openid-configuration?tenant=a",
+    )
+
+    assert client.discovery_url.endswith("?tenant=a")
+
+
+@pytest.mark.parametrize("verifier", ["v" * 42 + "+", "v" * 42 + " ", "é" * 43])
+async def test_authorization_url_refuses_a_verifier_character(
+    rp: RelyingParty, verifier: str
+) -> None:
+    """Test a verifier holding a character outside the unreserved set."""
+    with pytest.raises(ValueError, match="43"):
+        await rp.authorization_url(
+            redirect_uri=REDIRECT_URI, state="s", nonce="n", code_verifier=verifier
+        )

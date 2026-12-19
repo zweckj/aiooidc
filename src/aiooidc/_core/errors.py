@@ -1,5 +1,35 @@
 """The error classes. Which condition raises which class is public API."""
 
+from enum import StrEnum
+
+
+class IdTokenErrorReason(StrEnum):
+    """Why an ID token, the key set or a userinfo response was refused.
+
+    The values are stable codes; compare with the members.
+    """
+
+    NO_ACCEPTED_ALGORITHM = "no_accepted_algorithm"
+    MALFORMED = "malformed"
+    ALGORITHM_NOT_ACCEPTED = "algorithm_not_accepted"
+    KEY_SET_INVALID = "key_set_invalid"
+    UNKNOWN_KEY = "unknown_key"
+    KEY_NOT_FOR_SIGNATURES = "key_not_for_signatures"
+    KEY_TYPE_MISMATCH = "key_type_mismatch"
+    INVALID_SIGNATURE = "invalid_signature"
+    EXPIRED = "expired"
+    NOT_YET_VALID = "not_yet_valid"
+    INVALID_AUDIENCE = "invalid_audience"
+    MISSING_CLAIM = "missing_claim"
+    INVALID = "invalid"
+    ISSUER_MISMATCH = "issuer_mismatch"
+    AZP_MISSING = "azp_missing"
+    AZP_MISMATCH = "azp_mismatch"
+    NONCE_MISMATCH = "nonce_mismatch"
+    AT_HASH_MISMATCH = "at_hash_mismatch"
+    SUBJECT_CHANGED = "subject_changed"
+    USERINFO_SUBJECT_MISMATCH = "userinfo_subject_mismatch"
+
 
 class OidcError(Exception):
     """Base class for OpenID Connect errors."""
@@ -69,9 +99,11 @@ class OidcRevocationError(OidcError):
 
 
 class OidcIdTokenError(OidcError):
-    """Raised when an ID token fails validation; ``reason`` is a stable code."""
+    """Raised when an ID token fails validation; ``reason`` says why."""
 
-    def __init__(self, message: str, *, reason: str = "invalid") -> None:
+    def __init__(
+        self, message: str, *, reason: IdTokenErrorReason = IdTokenErrorReason.INVALID
+    ) -> None:
         """Initialize the error."""
         super().__init__(message)
         self.reason = reason
@@ -80,6 +112,11 @@ class OidcIdTokenError(OidcError):
 class OidcSubjectChangedError(OidcIdTokenError):
     """Raised when a refreshed ID token names another user (OIDC Core 12.2)."""
 
-    def __init__(self, message: str, *, reason: str = "subject_changed") -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        reason: IdTokenErrorReason = IdTokenErrorReason.SUBJECT_CHANGED,
+    ) -> None:
         """Initialize the error."""
         super().__init__(message, reason=reason)

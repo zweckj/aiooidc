@@ -7,6 +7,7 @@ from aiohttp import ClientSession
 import pytest
 
 from aiooidc.rp import (
+    ClientAuthMethod,
     OidcInvalidGrantError,
     OidcTokenError,
     OidcTransientError,
@@ -92,7 +93,7 @@ async def test_token_request_refuses_an_oversized_response(
 
     with pytest.raises(OidcTokenError, match="more than"):
         await rp.exchange_code(
-            code="code", redirect_uri=REDIRECT_URI, code_verifier="verifier"
+            code="code", redirect_uri=REDIRECT_URI, code_verifier="v" * 43
         )
 
 
@@ -230,7 +231,10 @@ async def test_basic_auth_form_encodes_the_credentials(
     """Test the credentials are form encoded before base64 (RFC 6749 2.3.1)."""
     idp.reply_json("POST", "/token", BEARER)
     client = RelyingParty(
-        session, issuer=idp.issuer, client_id=client_id, client_secret=client_secret
+        session=session,
+        issuer=idp.issuer,
+        client_id=client_id,
+        client_secret=client_secret,
     )
 
     await client.refresh("refresh")
@@ -329,3 +333,98 @@ async def test_insecure_token_endpoint(
     tokens = await client.refresh("refresh")
 
     assert tokens.access_token == "at"
+
+
+@pytest.mark.parametrize(
+    "body",
+    [BEARER, BEARER | {"id_token": None}, BEARER | {"refresh_token": "rt"}],
+    ids=["absent", "null", "refresh-token-only"],
+)
+async def test_exchange_code_requires_an_id_token(
+    rp: RelyingParty, idp: FakeProvider, body: dict[str, str | None]
+) -> None:
+    """Test a code exchange without an ID token is refused (OIDC Core 3.1.3.3)."""
+    idp.reply_json("POST", "/token", body | {"access_token": "the-secret-token"})
+
+    with pytest.raises(OidcTokenError, match="id_token") as err:
+        await rp.exchange_code(
+            code="code", redirect_uri=REDIRECT_URI, code_verifier="v" * 43
+        )
+
+    assert type(err.value) is OidcTokenError
+    assert err.value.status == 200
+    assert "the-secret-token" not in str(err.value)
+    assert "rt" not in str(err.value).split()
+
+
+async def test_refresh_allows_no_id_token(rp: RelyingParty, idp: FakeProvider) -> None:
+    """Test a refresh response may leave the ID token out."""
+    idp.reply_json("POST", "/token", BEARER | {"refresh_token": "rt"})
+
+    tokens = await rp.refresh("refresh")
+
+    assert tokens == TokenResponse(access_token="at", refresh_token="rt")
+
+
+@pytest.mark.parametrize(
+    "verifier",
+    ["v" * 42, "v" * 129, "v" * 42 + "=", "v" * 42 + "/", "v" * 43 + "\n"],
+    ids=["short", "long", "equals", "slash", "newline"],
+)
+async def test_exchange_code_refuses_a_bad_verifier_before_any_request(
+    session: ClientSession, provider: FakeProvider, verifier: str
+) -> None:
+    """Test a bad verifier is a ValueError before even the metadata is fetched."""
+    client = make_rp(session, provider)
+
+    with pytest.raises(ValueError, match="43"):
+        await client.exchange_code(
+            code="code", redirect_uri=REDIRECT_URI, code_verifier=verifier
+        )
+
+    assert not provider.requests
+
+
+@pytest.mark.parametrize(
+    ("method", "advertised", "basic"),
+    [
+        pytest.param(
+            ClientAuthMethod.CLIENT_SECRET_POST,
+            ["client_secret_basic", "client_secret_post"],
+            False,
+            id="post-where-both-advertised",
+        ),
+        pytest.param(
+            ClientAuthMethod.CLIENT_SECRET_BASIC,
+            ["client_secret_post"],
+            True,
+            id="basic-where-only-post-advertised",
+        ),
+        pytest.param(
+            ClientAuthMethod.CLIENT_SECRET_POST,
+            ["private_key_jwt"],
+            False,
+            id="post-where-neither-advertised",
+        ),
+    ],
+)
+async def test_configured_auth_method_is_used_as_is(
+    session: ClientSession,
+    provider: FakeProvider,
+    method: ClientAuthMethod,
+    advertised: list[str],
+    *,
+    basic: bool,
+) -> None:
+    """Test a configured method is used whatever the provider advertises."""
+    provider.serve_discovery(token_endpoint_auth_methods_supported=advertised)
+    provider.reply_json("POST", "/token", BEARER)
+    client = make_rp(
+        session, provider, client_secret="s3cret", token_endpoint_auth_method=method
+    )
+
+    await client.refresh("refresh")
+
+    request = provider.requests_to("/token")[-1]
+    assert ("Authorization" in request.headers) is basic
+    assert ("client_secret" in request.form) is not basic

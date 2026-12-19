@@ -18,26 +18,31 @@ from aiooidc._core.policy import DEFAULT_POLICY, Policy
 from aiooidc._core.tokens import TokenResponse
 from aiooidc._core.urls import require_url
 from aiooidc.rp._http import post_token_request
+from aiooidc.rp._session import SessionOwner
 
 
-class OAuth2Client:
+class OAuth2Client(SessionOwner):
     """Run the authorization code flow with PKCE at a plain OAuth 2.0 provider.
 
     Without a signed ID token, who signed in rests on what the access token
-    unlocks, which is the application's to look up.
+    unlocks, which is the application's to look up. Without a session, the
+    client opens its own on the first request; close it with close() or by
+    using the client with ``async with``.
     """
 
     def __init__(
         self,
-        session: ClientSession,
         *,
         authorization_endpoint: str,
         token_endpoint: str,
         client_id: str,
         client_secret: str | None = None,
         scopes: Sequence[str] = (),
-        token_endpoint_auth_method: ClientAuthMethod = "client_secret_basic",  # noqa: S107  # a method name, not a secret
+        token_endpoint_auth_method: ClientAuthMethod = (
+            ClientAuthMethod.CLIENT_SECRET_BASIC
+        ),
         policy: Policy = DEFAULT_POLICY,
+        session: ClientSession | None = None,
     ) -> None:
         """Initialize the client, refusing a bad argument."""
         allow_http = policy.allow_insecure_transport
@@ -50,7 +55,7 @@ class OAuth2Client:
         self._token_endpoint_auth_method = require_client_auth_method(
             token_endpoint_auth_method
         )
-        self._session = session
+        super().__init__(session)
         self._client_id = client_id
         self._client_secret = client_secret
         self._scopes = tuple(scopes)
@@ -104,7 +109,10 @@ class OAuth2Client:
     async def exchange_code(
         self, *, code: str, redirect_uri: str, code_verifier: str
     ) -> TokenResponse:
-        """Exchange an authorization code for tokens."""
+        """Exchange an authorization code for tokens.
+
+        A bad code verifier is a ValueError, raised before anything is sent.
+        """
         form, headers = client_auth(
             authorization_code_grant(
                 code=code, redirect_uri=redirect_uri, code_verifier=code_verifier
@@ -114,7 +122,7 @@ class OAuth2Client:
             self._token_endpoint_auth_method,
         )
         return await post_token_request(
-            self._session,
+            self._client_session(),
             self._token_endpoint,
             form,
             headers=headers,

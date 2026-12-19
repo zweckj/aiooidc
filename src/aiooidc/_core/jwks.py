@@ -4,22 +4,15 @@ from dataclasses import dataclass
 import logging
 from typing import Any
 
-from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
 import jwt
 
-from aiooidc._core.errors import OidcIdTokenError
+from aiooidc._core.errors import IdTokenErrorReason, OidcIdTokenError
+from aiooidc._core.policy import KeyType
 
 _LOGGER = logging.getLogger(__name__)
 
 # Shorter RSA keys can be factored with feasible effort; PyJWT only warns.
 MIN_RSA_KEY_BITS = 2048
-
-_PRIVATE_KEY_TYPES = (
-    rsa.RSAPrivateKey,
-    ec.EllipticCurvePrivateKey,
-    ed25519.Ed25519PrivateKey,
-    ed448.Ed448PrivateKey,
-)
 
 # What jwt.PyJWK raises for a malformed key. PyJWTError and ValueError are the
 # documented ones; the others escape for some hostile members (an "alg" that is
@@ -61,13 +54,25 @@ def parse_key_set(document: Any) -> tuple[SigningKey, ...]:
     """Return the usable keys of a key set, ignoring malformed keys one by one."""
     if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
         raise OidcIdTokenError(
-            "Provider key set is not a JWKS object", reason="key_set_invalid"
+            "Provider key set is not a JWKS object",
+            reason=IdTokenErrorReason.KEY_SET_INVALID,
         )
 
     parsed: list[SigningKey] = []
     for index, key in enumerate(document["keys"]):
         if not _is_well_formed(key):
             _LOGGER.debug("Ignoring malformed JWK at index %d", index)
+            continue
+        # "d" is the private member of every asymmetric key type, and PyJWK
+        # builds a private key only from it. Checked before PyJWK runs, since
+        # recovering the primes of an RSA key from a hostile "d" takes seconds
+        # of blocking work.
+        if "d" in key:
+            _LOGGER.warning(
+                "Ignoring JWK at index %d of the provider key set: it holds a"
+                " private key, which a provider must never publish",
+                index,
+            )
             continue
         try:
             jwk = jwt.PyJWK(key)
@@ -77,17 +82,7 @@ def parse_key_set(document: Any) -> tuple[SigningKey, ...]:
                 "Ignoring unusable JWK at index %d: %s", index, type(err).__name__
             )
             continue
-        if isinstance(jwk.key, _PRIVATE_KEY_TYPES):
-            _LOGGER.warning(
-                "Ignoring JWK at index %d of the provider key set: it holds a"
-                " private key, which a provider must never publish",
-                index,
-            )
-            continue
-        if (
-            isinstance(jwk.key, rsa.RSAPublicKey)
-            and jwk.key.key_size < MIN_RSA_KEY_BITS
-        ):
+        if jwk.key_type == KeyType.RSA and jwk.key.key_size < MIN_RSA_KEY_BITS:
             _LOGGER.warning(
                 "Ignoring JWK at index %d of the provider key set: its RSA key"
                 " has %d bits, fewer than the %d required",
@@ -100,7 +95,8 @@ def parse_key_set(document: Any) -> tuple[SigningKey, ...]:
 
     if not parsed:
         raise OidcIdTokenError(
-            "Provider key set has no usable key", reason="key_set_invalid"
+            "Provider key set has no usable key",
+            reason=IdTokenErrorReason.KEY_SET_INVALID,
         )
     return tuple(parsed)
 
@@ -120,5 +116,5 @@ def check_key_use(key: SigningKey, kid: Any) -> None:
     ):
         raise OidcIdTokenError(
             f"Key {kid!r} is not published for verifying signatures",
-            reason="key_not_for_signatures",
+            reason=IdTokenErrorReason.KEY_NOT_FOR_SIGNATURES,
         )

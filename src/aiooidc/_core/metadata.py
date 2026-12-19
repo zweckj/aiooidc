@@ -20,6 +20,7 @@ class ProviderMetadata:
     revocation_endpoint: str | None = None
     id_token_signing_alg_values_supported: tuple[str, ...] = ()
     token_endpoint_auth_methods_supported: tuple[str, ...] = ()
+    revocation_endpoint_auth_methods_supported: tuple[str, ...] = ()
     scopes_supported: tuple[str, ...] = ()
     authorization_response_iss_parameter_supported: bool = False
 
@@ -30,6 +31,7 @@ _OPTIONAL_ENDPOINTS = ("userinfo_endpoint", "revocation_endpoint")
 _STRING_ARRAYS = (
     "id_token_signing_alg_values_supported",
     "token_endpoint_auth_methods_supported",
+    "revocation_endpoint_auth_methods_supported",
     "scopes_supported",
     "code_challenge_methods_supported",
 )
@@ -113,7 +115,8 @@ def parse_provider_metadata(
     if challenge_methods and PKCE_CHALLENGE_METHOD not in challenge_methods:
         raise OidcDiscoveryError(
             f"The provider does not offer the {PKCE_CHALLENGE_METHOD} PKCE"
-            f" challenge method, it only offers {', '.join(challenge_methods)}"
+            f" challenge method, it only offers"
+            f" {', '.join(repr(method) for method in challenge_methods)}"
         )
 
     return ProviderMetadata(
@@ -128,6 +131,9 @@ def parse_provider_metadata(
         ],
         token_endpoint_auth_methods_supported=arrays[
             "token_endpoint_auth_methods_supported"
+        ],
+        revocation_endpoint_auth_methods_supported=arrays[
+            "revocation_endpoint_auth_methods_supported"
         ],
         scopes_supported=arrays["scopes_supported"],
         authorization_response_iss_parameter_supported=iss_parameter,

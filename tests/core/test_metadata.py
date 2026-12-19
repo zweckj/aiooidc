@@ -33,6 +33,7 @@ def test_parsed() -> None:
         _document(
             revocation_endpoint=f"{BASE}/revoke",
             token_endpoint_auth_methods_supported=["client_secret_post"],
+            revocation_endpoint_auth_methods_supported=["client_secret_basic"],
             scopes_supported=["openid", "email"],
             code_challenge_methods_supported=["plain", "S256"],
             authorization_response_iss_parameter_supported=True,
@@ -49,6 +50,7 @@ def test_parsed() -> None:
         revocation_endpoint=f"{BASE}/revoke",
         id_token_signing_alg_values_supported=("RS256",),
         token_endpoint_auth_methods_supported=("client_secret_post",),
+        revocation_endpoint_auth_methods_supported=("client_secret_basic",),
         scopes_supported=("openid", "email"),
         authorization_response_iss_parameter_supported=True,
     )
@@ -69,6 +71,7 @@ def test_minimal() -> None:
     assert metadata.revocation_endpoint is None
     assert metadata.id_token_signing_alg_values_supported == ()
     assert metadata.token_endpoint_auth_methods_supported == ()
+    assert metadata.revocation_endpoint_auth_methods_supported == ()
     assert metadata.scopes_supported == ()
     assert metadata.authorization_response_iss_parameter_supported is False
 
@@ -117,6 +120,7 @@ def test_document_must_be_an_object(document: Any) -> None:
             for name in (
                 "id_token_signing_alg_values_supported",
                 "token_endpoint_auth_methods_supported",
+                "revocation_endpoint_auth_methods_supported",
                 "scopes_supported",
                 "code_challenge_methods_supported",
             )
@@ -159,6 +163,7 @@ def test_optional_endpoint_null_is_absent(name: str) -> None:
     [
         "id_token_signing_alg_values_supported",
         "token_endpoint_auth_methods_supported",
+        "revocation_endpoint_auth_methods_supported",
         "scopes_supported",
     ],
 )
@@ -199,6 +204,14 @@ def test_pkce_methods(methods: list[str], *, accepted: bool) -> None:
         return
     with pytest.raises(OidcDiscoveryError, match="S256"):
         _parse(document)
+
+
+def test_offered_pkce_methods_are_quoted() -> None:
+    """Test the provider's PKCE methods appear quoted in the message."""
+    with pytest.raises(OidcDiscoveryError) as err:
+        _parse(_document(code_challenge_methods_supported=["plain", "a\nb"]))
+
+    assert "'plain', 'a\\nb'" in str(err.value)
 
 
 def test_http_endpoints_with_insecure_transport() -> None:

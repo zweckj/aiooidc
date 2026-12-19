@@ -7,6 +7,7 @@ from aiohttp import ClientSession
 import pytest
 
 from aiooidc.rp import (
+    ClientAuthMethod,
     OAuth2Client,
     OidcConfigurationError,
     OidcError,
@@ -19,6 +20,8 @@ from tests.provider import FakeProvider, Reply
 from tests.tokens import CLIENT_ID
 
 CODE_VERIFIER = "v" * 43
+BASIC = ClientAuthMethod.CLIENT_SECRET_BASIC
+POST = ClientAuthMethod.CLIENT_SECRET_POST
 REDIRECT_URI = "https://app.example.com/cb"
 
 
@@ -33,7 +36,7 @@ def _oauth2_client(
         "client_id": CLIENT_ID,
         "client_secret": "secret",
     } | kwargs
-    return OAuth2Client(session, **arguments)
+    return OAuth2Client(session=session, **arguments)
 
 
 async def test_oauth2_authorize_url(session: ClientSession) -> None:
@@ -61,17 +64,15 @@ async def test_oauth2_authorize_url(session: ClientSession) -> None:
 @pytest.mark.parametrize(
     ("client_secret", "token_endpoint_auth_method", "expected_body", "has_auth"),
     [
-        pytest.param("secret", "client_secret_basic", {}, True, id="basic"),
+        pytest.param("secret", BASIC, {}, True, id="basic"),
         pytest.param(
             "secret",
-            "client_secret_post",
+            POST,
             {"client_id": CLIENT_ID, "client_secret": "secret"},
             False,
             id="post",
         ),
-        pytest.param(
-            None, "client_secret_basic", {"client_id": CLIENT_ID}, False, id="public"
-        ),
+        pytest.param(None, BASIC, {"client_id": CLIENT_ID}, False, id="public"),
     ],
 )
 async def test_oauth2_exchange_auth_methods(
@@ -79,7 +80,7 @@ async def test_oauth2_exchange_auth_methods(
     provider: FakeProvider,
     *,
     client_secret: str | None,
-    token_endpoint_auth_method: str,
+    token_endpoint_auth_method: ClientAuthMethod,
     expected_body: dict[str, str],
     has_auth: bool,
 ) -> None:
@@ -195,15 +196,13 @@ def test_oauth2_refuses_an_unknown_auth_method(
 
 def test_oauth2_attributes(session: ClientSession) -> None:
     """Test the read-only attributes keep what was given."""
-    client = _oauth2_client(
-        session, scopes=["read"], token_endpoint_auth_method="client_secret_post"
-    )
+    client = _oauth2_client(session, scopes=["read"], token_endpoint_auth_method=POST)
 
     assert client.authorization_endpoint == "https://idp.example.com/authorize"
     assert client.token_endpoint == "https://idp.example.com/token"
     assert client.client_id == CLIENT_ID
     assert client.scopes == ("read",)
-    assert client.token_endpoint_auth_method == "client_secret_post"
+    assert client.token_endpoint_auth_method is POST
     assert client.policy == Policy()
     assert "secret" not in repr(client)
 
@@ -259,3 +258,22 @@ async def test_oauth2_exchange_sends_the_grant(
         "redirect_uri": REDIRECT_URI,
         "code_verifier": CODE_VERIFIER,
     }
+
+
+@pytest.mark.parametrize(
+    "verifier",
+    ["v" * 42, "v" * 129, "v" * 42 + "+", "v" * 42 + "%"],
+    ids=["short", "long", "plus", "percent"],
+)
+async def test_oauth2_exchange_refuses_a_bad_verifier_before_any_request(
+    session: ClientSession, provider: FakeProvider, verifier: str
+) -> None:
+    """Test a bad verifier is a ValueError and nothing is sent."""
+    client = _oauth2_client(session, provider)
+
+    with pytest.raises(ValueError, match="43"):
+        await client.exchange_code(
+            code="code", redirect_uri=REDIRECT_URI, code_verifier=verifier
+        )
+
+    assert not provider.requests

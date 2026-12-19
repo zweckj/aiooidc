@@ -138,7 +138,7 @@ async def test_discovery_allows_an_issuer_with_a_trailing_slash(
     """Test providers that end their issuer in a slash are usable."""
     issuer = f"{provider.issuer}/"
     provider.serve_discovery(issuer=issuer)
-    client = RelyingParty(session, issuer=issuer, client_id=CLIENT_ID)
+    client = RelyingParty(session=session, issuer=issuer, client_id=CLIENT_ID)
 
     metadata = await client.metadata()
 
@@ -189,7 +189,7 @@ async def test_async_discover_does_not_compare_issuer(
     """Test standalone discovery validates metadata without issuer binding."""
     provider.serve_discovery(issuer="https://other.example.com")
 
-    metadata = await discover(session, provider.url(DISCOVERY_PATH))
+    metadata = await discover(provider.url(DISCOVERY_PATH), session=session)
 
     assert metadata.issuer == "https://other.example.com"
 
@@ -253,7 +253,7 @@ async def test_discovery_failures(
 async def test_discover_applies_the_url_rule(session: ClientSession) -> None:
     """Test discover() refuses a URL that fails the rule, before any request."""
     with pytest.raises(ValueError, match="discovery_url"):
-        await discover(session, "http://idp.example.com/.well-known/x")
+        await discover("http://idp.example.com/.well-known/x", session=session)
 
 
 async def test_discover_allows_http_when_insecure_transport_is_allowed(
@@ -263,7 +263,7 @@ async def test_discover_allows_http_when_insecure_transport_is_allowed(
     http_provider.serve_discovery()
 
     metadata = await discover(
-        session, http_provider.url(DISCOVERY_PATH), policy=INSECURE
+        http_provider.url(DISCOVERY_PATH), session=session, policy=INSECURE
     )
 
     assert metadata.issuer == http_provider.issuer
@@ -278,7 +278,7 @@ async def test_discover_refuses_plain_s256(
     )
 
     with pytest.raises(OidcDiscoveryError, match="S256"):
-        await discover(session, provider.url(DISCOVERY_PATH))
+        await discover(provider.url(DISCOVERY_PATH), session=session)
 
 
 async def test_discovery_url_defaults_to_the_well_known_path(

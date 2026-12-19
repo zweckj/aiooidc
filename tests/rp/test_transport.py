@@ -57,7 +57,7 @@ async def test_a_body_in_pieces_is_read_whole(
 
     async with session.get(provider.url(DISCOVERY_PATH)) as response:
         first_read = await response.content.read(len(body) + 1)
-    metadata = await discover(session, provider.url(DISCOVERY_PATH))
+    metadata = await discover(provider.url(DISCOVERY_PATH), session=session)
 
     assert len(first_read) < len(body)
     assert metadata.issuer == provider.issuer
@@ -105,7 +105,7 @@ async def test_one_byte_over_the_cap_is_refused(
     )
 
     with pytest.raises(OidcDiscoveryError, match="larger than"):
-        await discover(session, provider.url(DISCOVERY_PATH), policy=policy)
+        await discover(provider.url(DISCOVERY_PATH), session=session, policy=policy)
 
     provider.reply_json("GET", DISCOVERY_PATH, document)
     provider.reply(
@@ -162,7 +162,9 @@ async def test_json_document_timeouts(
     provider.reply("GET", DISCOVERY_PATH, reply)
 
     with pytest.raises(error) as err:
-        await discover(session, provider.url(DISCOVERY_PATH), policy=fast_policy())
+        await discover(
+            provider.url(DISCOVERY_PATH), session=session, policy=fast_policy()
+        )
 
     assert type(err.value) is error
 
@@ -222,7 +224,7 @@ async def test_bearer_timeouts(
 
     with pytest.raises(error) as err:
         await bearer_get_json(
-            session, provider.url("/user"), "at", policy=fast_policy()
+            provider.url("/user"), "at", session=session, policy=fast_policy()
         )
 
     assert type(err.value) is error
@@ -236,7 +238,7 @@ async def test_a_connection_dropped_mid_body_is_transient(
 
     with pytest.raises(OidcTransientError, match="Error fetching"):
         await bearer_get_json(
-            session, provider.url("/user"), "at", policy=fast_policy()
+            provider.url("/user"), "at", session=session, policy=fast_policy()
         )
 
 
@@ -294,7 +296,9 @@ async def test_the_connection_is_released_on_every_path(
             "GET",
             DISCOVERY_PATH,
             reply,
-            lambda: discover(session, provider.url(DISCOVERY_PATH), policy=policy),
+            lambda: discover(
+                provider.url(DISCOVERY_PATH), session=session, policy=policy
+            ),
         )
         for reply in (
             Reply(status=302),
@@ -318,7 +322,7 @@ async def test_the_connection_is_released_on_every_path(
     assert not unexpected
 
     provider.serve_discovery()
-    assert await discover(session, provider.url(DISCOVERY_PATH), policy=policy)
+    assert await discover(provider.url(DISCOVERY_PATH), session=session, policy=policy)
 
 
 @pytest.fixture
@@ -352,7 +356,7 @@ async def test_raise_for_status_session_does_not_change_the_classification(
         await client.revoke("rt")
     assert err.value.status == 400
     with pytest.raises(OidcDiscoveryError, match="404"):
-        await discover(session, provider.url("/missing"))
+        await discover(provider.url("/missing"), session=session)
 
 
 BOMB_INFLATED = 64 * 1024 * 1024
@@ -402,7 +406,7 @@ async def test_a_compressed_bomb_costs_no_more_than_the_cap(
         "discovery": (
             "GET",
             DISCOVERY_PATH,
-            lambda: discover(session, provider.url(DISCOVERY_PATH)),
+            lambda: discover(provider.url(DISCOVERY_PATH), session=session),
             OidcDiscoveryError,
         ),
         "key set": (
@@ -420,7 +424,7 @@ async def test_a_compressed_bomb_costs_no_more_than_the_cap(
         "bearer": (
             "GET",
             "/user",
-            lambda: bearer_get_json(session, provider.url("/user"), "at"),
+            lambda: bearer_get_json(provider.url("/user"), "at", session=session),
             OidcError,
         ),
     }

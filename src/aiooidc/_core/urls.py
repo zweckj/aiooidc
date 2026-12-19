@@ -34,3 +34,16 @@ def require_url(value: str, name: str, *, allow_http: bool) -> str:
     if not is_endpoint_url(value, allow_http=allow_http):
         raise OidcConfigurationError(f"{name} {URL_RULE}")
     return value
+
+
+def require_issuer(value: str, *, allow_http: bool) -> str:
+    """Return an issuer argument: an endpoint URL without a query.
+
+    OpenID Connect Discovery section 3 forbids a query in an issuer, so it
+    could never equal the iss of a conforming provider.
+    """
+    require_url(value, "issuer", allow_http=allow_http)
+    # The raw query, so nothing is decoded; an empty "?" is no query.
+    if URL(value).raw_query_string:
+        raise OidcConfigurationError("issuer must not have a query")
+    return value

@@ -7,6 +7,8 @@ from aiohttp import ClientSession
 import pytest
 
 from aiooidc.rp import (
+    ClientAuthMethod,
+    IdTokenErrorReason,
     OidcAccessTokenRejectedError,
     OidcConfigurationError,
     OidcDiscoveryError,
@@ -17,6 +19,7 @@ from aiooidc.rp import (
     OidcTransientError,
     Policy,
     RelyingParty,
+    TokenTypeHint,
     bearer_get_json,
 )
 from tests.conftest import make_rp
@@ -88,9 +91,9 @@ async def test_bearer_get_sends_the_token_and_headers(
     provider.reply_json("GET", "/user", {"id": 1})
 
     body = await bearer_get_json(
-        session,
         provider.url("/user"),
         "token",
+        session=session,
         endpoint="profile",
         headers={"X-Api-Version": "1"},
     )
@@ -113,7 +116,7 @@ async def test_bearer_get_refuses_redirects(
 
     with pytest.raises(OidcError, match="redirects"):
         await bearer_get_json(
-            session, provider.url("/user"), "token", endpoint="profile"
+            provider.url("/user"), "token", session=session, endpoint="profile"
         )
 
 
@@ -132,7 +135,7 @@ async def test_bearer_get_refuses_unusable_bodies(
 
     with pytest.raises(OidcError, match=match) as err:
         await bearer_get_json(
-            session, provider.url("/user"), "token", endpoint="profile"
+            provider.url("/user"), "token", session=session, endpoint="profile"
         )
 
     assert type(err.value) is OidcError
@@ -165,7 +168,7 @@ async def test_bearer_get_rows(
     provider.reply("GET", "/user", reply)
 
     with pytest.raises(error) as err:
-        await bearer_get_json(session, provider.url("/user"), "token")
+        await bearer_get_json(provider.url("/user"), "token", session=session)
 
     assert type(err.value) is error
 
@@ -177,7 +180,7 @@ async def test_bearer_get_returns_any_json(
     """Test the decoded value of any JSON type is returned."""
     provider.reply("GET", "/user", Reply(body=body))
 
-    result = await bearer_get_json(session, provider.url("/user"), "token")
+    result = await bearer_get_json(provider.url("/user"), "token", session=session)
 
     assert result == json.loads(body)
 
@@ -189,9 +192,9 @@ async def test_bearer_get_replaces_the_callers_authorization(
     provider.reply_json("GET", "/user", {})
 
     await bearer_get_json(
-        session,
         provider.url("/user"),
         "token",
+        session=session,
         headers={"authorization": "Basic x", "AUTHORIZATION": "y", "X-Other": "z"},
     )
 
@@ -205,7 +208,7 @@ async def test_bearer_get_refuses_plain_http(
 ) -> None:
     """Test a plain HTTP URL is refused before any request."""
     with pytest.raises(OidcConfigurationError, match="url"):
-        await bearer_get_json(session, http_provider.url("/user"), "token")
+        await bearer_get_json(http_provider.url("/user"), "token", session=session)
 
     assert not http_provider.requests
 
@@ -217,9 +220,9 @@ async def test_bearer_get_allows_plain_http_when_insecure(
     http_provider.reply_json("GET", "/user", {"id": 1})
 
     body = await bearer_get_json(
-        session,
         http_provider.url("/user"),
         "token",
+        session=session,
         policy=Policy(allow_insecure_transport=True),
     )
 
@@ -276,7 +279,7 @@ async def test_userinfo_for_another_subject(
     with pytest.raises(OidcIdTokenError) as err:
         await rp.userinfo("at", subject=SUBJECT)
 
-    assert err.value.reason == "userinfo_subject_mismatch"
+    assert err.value.reason is IdTokenErrorReason.USERINFO_SUBJECT_MISMATCH
 
 
 async def test_userinfo_access_token_rejected(
@@ -348,7 +351,7 @@ async def test_revoke_hint_and_auth(
     provider.reply("POST", "/revoke", Reply())
     client = make_rp(session, provider, client_secret="s3cret")
 
-    await client.revoke("at", token_type_hint="access_token")
+    await client.revoke("at", token_type_hint=TokenTypeHint.ACCESS_TOKEN)
     await client.revoke("at", token_type_hint=None)
 
     first, second = provider.requests_to("/revoke")
@@ -391,31 +394,45 @@ async def test_revoke_passes_errors_through(
     assert not provider.requests_to("/revoke")
 
 
-CONTROL_CHARACTERS = [chr(code) for code in range(0x20)] + ["\x7f"]
+# Everything outside %x21-7E: control characters, the space, DEL, non-ASCII.
+REFUSED_TOKENS = {
+    "empty": "",
+    "space": "a b",
+    "only-space": " ",
+    "del": "a\x7fb",
+    "nul": "a\x00b",
+    "tab": "a\tb",
+    "cr-lf": "a\r\nX-Injected: 1",
+    "trailing-newline": "abc\n",
+    "non-ascii": "t\u00f6k\u00e9n",
+    "nbsp": "\u00a0x",
+    "line-separator": "a\u2028b",
+    **{f"U+{code:04X}": f"a{chr(code)}b" for code in range(0x20)},
+}
 
 
-@pytest.mark.parametrize(
-    "char", CONTROL_CHARACTERS, ids=[f"U+{ord(c):04X}" for c in CONTROL_CHARACTERS]
-)
-async def test_bearer_get_refuses_a_control_character_in_the_token(
-    session: ClientSession, provider: FakeProvider, char: str
+@pytest.mark.parametrize("token", REFUSED_TOKENS.values(), ids=REFUSED_TOKENS.keys())
+async def test_bearer_get_refuses_a_token_outside_vschar(
+    session: ClientSession, provider: FakeProvider, token: str
 ) -> None:
-    """Test a token that would inject a header is refused before any request."""
+    """Test an empty token, or one outside %x21-7E, is refused before any request."""
     provider.reply_json("GET", "/user", {"id": 1})
 
-    with pytest.raises(OidcError, match="control character") as err:
-        await bearer_get_json(session, provider.url("/user"), f"a{char}X-Injected: 1")
+    with pytest.raises(OidcError, match="access token") as err:
+        await bearer_get_json(provider.url("/user"), token, session=session)
 
     assert type(err.value) is OidcError
     assert "X-Injected" not in str(err.value)
+    if token.strip():
+        assert token not in str(err.value)
     assert not provider.requests
 
 
-async def test_userinfo_refuses_a_control_character_in_the_token(
+async def test_userinfo_refuses_a_token_outside_vschar(
     rp: RelyingParty, idp: FakeProvider
 ) -> None:
     """Test userinfo refuses an access token holding CR LF, sending nothing."""
-    with pytest.raises(OidcError, match="control character") as err:
+    with pytest.raises(OidcError, match="access token") as err:
         await rp.userinfo("a\r\nX-Injected: 1", subject=SUBJECT)
 
     assert type(err.value) is OidcError
@@ -423,13 +440,120 @@ async def test_userinfo_refuses_a_control_character_in_the_token(
 
 
 @pytest.mark.parametrize(
-    "token", ["a b", "tökén-ü", "\u00a0x"], ids=["space", "non-ascii", "nbsp"]
+    "token",
+    ["!", "~", "!~", "".join(chr(code) for code in range(0x21, 0x7F))],
+    ids=["x21", "x7E", "both-ends", "every-vschar"],
 )
-async def test_bearer_get_sends_spaces_and_non_ascii(
+async def test_bearer_get_sends_every_visible_ascii_character(
     session: ClientSession, provider: FakeProvider, token: str
 ) -> None:
-    """Test a token with a space or non-ASCII characters is still sent."""
+    """Test a token of %x21 to %x7E characters is sent as it is."""
     provider.reply_json("GET", "/user", {"id": 1})
 
-    assert await bearer_get_json(session, provider.url("/user"), token) == {"id": 1}
-    assert len(provider.requests_to("/user")) == 1
+    assert await bearer_get_json(provider.url("/user"), token, session=session) == {
+        "id": 1
+    }
+    assert provider.requests_to("/user")[-1].headers["Authorization"] == (
+        f"Bearer {token}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("revocation_methods", "basic"),
+    [
+        pytest.param(["client_secret_basic"], True, id="revocation-list-basic"),
+        pytest.param(None, False, id="absent-falls-back-to-token-list"),
+        pytest.param([], False, id="empty-falls-back-to-token-list"),
+    ],
+)
+async def test_revocation_authenticates_by_its_own_list(
+    session: ClientSession,
+    provider: FakeProvider,
+    revocation_methods: list[str] | None,
+    *,
+    basic: bool,
+) -> None:
+    """Test revocation chooses from its own methods, else from the token endpoint's."""
+    discovery: dict[str, Any] = {
+        "revocation_endpoint": provider.url("/revoke"),
+        "token_endpoint_auth_methods_supported": ["client_secret_post"],
+    }
+    if revocation_methods is not None:
+        discovery["revocation_endpoint_auth_methods_supported"] = revocation_methods
+    provider.serve_discovery(**discovery)
+    provider.reply("POST", "/revoke", Reply())
+    provider.reply_json(
+        "POST", "/token", {"access_token": "at", "token_type": "Bearer"}
+    )
+    client = make_rp(session, provider, client_secret="s3cret")
+
+    await client.revoke("rt")
+    await client.refresh("rt")
+
+    revocation = provider.requests_to("/revoke")[-1]
+    assert ("Authorization" in revocation.headers) is basic
+    assert ("client_secret" in revocation.form) is not basic
+    # The token endpoint keeps its own list.
+    assert provider.requests_to("/token")[-1].form["client_secret"] == "s3cret"
+
+
+async def test_revocation_list_without_a_fitting_method(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a revocation list naming no usable method refuses before sending."""
+    provider.serve_discovery(
+        revocation_endpoint=provider.url("/revoke"),
+        revocation_endpoint_auth_methods_supported=["private_key_jwt"],
+    )
+    client = make_rp(session, provider, client_secret="s3cret")
+
+    with pytest.raises(OidcTokenError, match="authentication method"):
+        await client.revoke("rt")
+
+    assert not provider.requests_to("/revoke")
+
+
+async def test_configured_post_is_used_for_revocation(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test an explicit post is used where the provider advertises both methods."""
+    both = ["client_secret_basic", "client_secret_post"]
+    provider.serve_discovery(
+        revocation_endpoint=provider.url("/revoke"),
+        token_endpoint_auth_methods_supported=both,
+        revocation_endpoint_auth_methods_supported=both,
+    )
+    provider.reply("POST", "/revoke", Reply())
+    client = make_rp(
+        session,
+        provider,
+        client_secret="s3cret",
+        token_endpoint_auth_method=ClientAuthMethod.CLIENT_SECRET_POST,
+    )
+
+    assert await client.revoke("rt") is True
+
+    request = provider.requests_to("/revoke")[-1]
+    assert "Authorization" not in request.headers
+    assert request.form == {
+        "token": "rt",
+        "token_type_hint": "refresh_token",
+        "client_id": CLIENT_ID,
+        "client_secret": "s3cret",
+    }
+
+
+async def test_revoke_hint_given_as_a_string(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a hint given as a plain string is sent as it is."""
+    provider.serve_discovery(revocation_endpoint=provider.url("/revoke"))
+    provider.reply("POST", "/revoke", Reply())
+    client = make_rp(session, provider)
+    hint: Any = "access_token"
+
+    await client.revoke("at", token_type_hint=hint)
+
+    assert provider.requests_to("/revoke")[-1].form["token_type_hint"] == (
+        TokenTypeHint.ACCESS_TOKEN
+    )

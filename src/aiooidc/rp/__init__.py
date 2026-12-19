@@ -5,6 +5,7 @@ Everything public is importable from here and nowhere else.
 
 from aiooidc._core.client_auth import ClientAuthMethod
 from aiooidc._core.errors import (
+    IdTokenErrorReason,
     OidcAccessTokenRejectedError,
     OidcAuthorizationResponseError,
     OidcConfigurationError,
@@ -19,8 +20,8 @@ from aiooidc._core.errors import (
 )
 from aiooidc._core.metadata import ProviderMetadata
 from aiooidc._core.pkce import generate_code_verifier
-from aiooidc._core.policy import DEFAULT_POLICY, Policy
-from aiooidc._core.tokens import TokenResponse
+from aiooidc._core.policy import DEFAULT_POLICY, Policy, SigningAlgorithm
+from aiooidc._core.tokens import TokenResponse, TokenTypeHint
 from aiooidc.rp._discovery import bearer_get_json, discover
 from aiooidc.rp._oauth2 import OAuth2Client
 from aiooidc.rp._relying_party import RelyingParty
@@ -28,6 +29,7 @@ from aiooidc.rp._relying_party import RelyingParty
 __all__ = [
     "DEFAULT_POLICY",
     "ClientAuthMethod",
+    "IdTokenErrorReason",
     "OAuth2Client",
     "OidcAccessTokenRejectedError",
     "OidcAuthorizationResponseError",
@@ -43,7 +45,9 @@ __all__ = [
     "Policy",
     "ProviderMetadata",
     "RelyingParty",
+    "SigningAlgorithm",
     "TokenResponse",
+    "TokenTypeHint",
     "bearer_get_json",
     "discover",
     "generate_code_verifier",

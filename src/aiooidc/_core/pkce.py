@@ -3,11 +3,16 @@
 import base64
 from collections.abc import Mapping
 import hashlib
+import re
 import secrets
 
 from yarl import URL
 
 from aiooidc._core.policy import PKCE_CHALLENGE_METHOD
+from aiooidc._core.tokens import GrantType
+
+# RFC 7636 section 4.1: 43 to 128 unreserved characters.
+_CODE_VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}")
 
 
 def generate_code_verifier(length: int = 128) -> str:
@@ -17,10 +22,18 @@ def generate_code_verifier(length: int = 128) -> str:
     return secrets.token_urlsafe(96)[:length]
 
 
+def require_code_verifier(code_verifier: str) -> None:
+    """Raise ValueError unless a code verifier has the form RFC 7636 requires."""
+    # fullmatch, since "$" would also match before a trailing newline.
+    if not _CODE_VERIFIER.fullmatch(code_verifier):
+        raise ValueError(
+            "The code verifier must be 43 to 128 characters from A-Z, a-z, 0-9 and -._~"
+        )
+
+
 def compute_code_challenge(code_verifier: str) -> str:
     """Return the S256 code challenge of a code verifier."""
-    if not 43 <= len(code_verifier) <= 128:
-        raise ValueError("The code verifier must be 43 to 128 characters long")
+    require_code_verifier(code_verifier)
     hashed = hashlib.sha256(code_verifier.encode("ascii")).digest()
     return base64.urlsafe_b64encode(hashed).decode("ascii").replace("=", "")
 
@@ -36,9 +49,15 @@ def pkce_parameters(code_verifier: str) -> dict[str, str]:
 def authorization_code_grant(
     *, code: str, redirect_uri: str, code_verifier: str
 ) -> dict[str, str]:
-    """Return the token request form that redeems an authorization code."""
+    """Return the token request form that redeems an authorization code.
+
+    The code verifier is checked first, so a bad one is refused before
+    anything is sent.
+    """
+    require_code_verifier(code_verifier)
     return {
-        "grant_type": "authorization_code",
+        # The plain string: the form holds str values only.
+        "grant_type": GrantType.AUTHORIZATION_CODE.value,
         "code": code,
         "redirect_uri": redirect_uri,
         "code_verifier": code_verifier,

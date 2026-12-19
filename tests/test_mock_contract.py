@@ -16,6 +16,7 @@ from aiohttp import ClientConnectionError, ClientSession, StreamReader
 import pytest
 
 from aiooidc.rp import (
+    ClientAuthMethod,
     OAuth2Client,
     OidcTransientError,
     RelyingParty,
@@ -203,7 +204,7 @@ async def test_every_operation_keeps_the_mock_contract(
     """Test every public operation through the stand-in."""
     session = _session(stand_in)
     client = RelyingParty(
-        session, issuer=ISSUER, client_id=CLIENT_ID, client_secret="s3cret"
+        session=session, issuer=ISSUER, client_id=CLIENT_ID, client_secret="s3cret"
     )
 
     await client.metadata()
@@ -223,17 +224,20 @@ async def test_every_operation_keeps_the_mock_contract(
     )
     assert await client.userinfo(tokens.access_token, subject=claims["sub"])
     assert await client.revoke("rt") is True
-    await discover(session, DISCOVERY_URL)
+    await discover(DISCOVERY_URL, session=session)
     assert await bearer_get_json(
-        session, "https://api.example.com/user", "at", headers={"X-Api-Version": "1"}
+        "https://api.example.com/user",
+        "at",
+        session=session,
+        headers={"X-Api-Version": "1"},
     ) == {"id": 1}
     oauth2 = OAuth2Client(
-        session,
+        session=session,
         authorization_endpoint=f"{ISSUER}/authorize",
         token_endpoint=f"{ISSUER}/token",
         client_id=CLIENT_ID,
         client_secret="s3cret",
-        token_endpoint_auth_method="client_secret_post",
+        token_endpoint_auth_method=ClientAuthMethod.CLIENT_SECRET_POST,
     )
     await oauth2.exchange_code(
         code="code", redirect_uri="https://app.example.com/cb", code_verifier="v" * 43
@@ -264,7 +268,9 @@ async def test_every_operation_keeps_the_mock_contract(
 async def test_a_closing_response_is_transient(stand_in: StandInSession) -> None:
     """Test .content raising for a closing mock response is a transient error."""
     stand_in.respond("GET", DISCOVERY_URL, discovery_document(ISSUER), closing=True)
-    client = RelyingParty(_session(stand_in), issuer=ISSUER, client_id=CLIENT_ID)
+    client = RelyingParty(
+        session=_session(stand_in), issuer=ISSUER, client_id=CLIENT_ID
+    )
 
     with pytest.raises(OidcTransientError):
         await client.metadata()
@@ -276,6 +282,8 @@ async def test_a_large_body_is_read_through_one_stream(
     """Test a body above the stream's buffer limit is read whole."""
     document = discovery_document(ISSUER) | {"pad": "x" * 200_000}
     stand_in.respond("GET", DISCOVERY_URL, document)
-    client = RelyingParty(_session(stand_in), issuer=ISSUER, client_id=CLIENT_ID)
+    client = RelyingParty(
+        session=_session(stand_in), issuer=ISSUER, client_id=CLIENT_ID
+    )
 
     assert (await client.metadata()).issuer == ISSUER

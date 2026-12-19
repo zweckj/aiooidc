@@ -6,6 +6,7 @@ import pytest
 
 import aiooidc.rp
 from aiooidc.rp import (
+    IdTokenErrorReason,
     OidcAccessTokenRejectedError,
     OidcAuthorizationResponseError,
     OidcConfigurationError,
@@ -60,8 +61,8 @@ def test_default_attributes() -> None:
     token = OidcTokenError("m")
     assert (token.status, token.error, token.error_description) == (None, None, None)
     assert OidcRevocationError("m").status is None
-    assert OidcIdTokenError("m").reason == "invalid"
-    assert OidcSubjectChangedError("m").reason == "subject_changed"
+    assert OidcIdTokenError("m").reason is IdTokenErrorReason.INVALID
+    assert OidcSubjectChangedError("m").reason is IdTokenErrorReason.SUBJECT_CHANGED
     assert OidcInvalidGrantError("revoked").error is None
 
 
@@ -76,7 +77,10 @@ def test_keyword_attributes() -> None:
         "gone",
     )
     assert OidcRevocationError("m", status=403).status == 403
-    assert OidcIdTokenError("m", reason="expired").reason == "expired"
+    assert (
+        OidcIdTokenError("m", reason=IdTokenErrorReason.EXPIRED).reason
+        is IdTokenErrorReason.EXPIRED
+    )
     with pytest.raises(TypeError):
         OidcTokenError("m", 400)  # ty: ignore[too-many-positional-arguments]  # the point of the test
 
@@ -87,11 +91,14 @@ def test_public_names() -> None:
         [
             "ClientAuthMethod",
             "DEFAULT_POLICY",
+            "IdTokenErrorReason",
             "OAuth2Client",
             "Policy",
             "ProviderMetadata",
             "RelyingParty",
+            "SigningAlgorithm",
             "TokenResponse",
+            "TokenTypeHint",
             "bearer_get_json",
             "discover",
             "generate_code_verifier",

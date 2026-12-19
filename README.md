@@ -4,8 +4,13 @@ A strict, async OpenID Connect library built on aiohttp.
 
 `aiooidc.rp` is a relying party: it signs users in with an external OpenID Connect
 provider, using the authorization code flow with PKCE. Applications rely on it to decide
-whether a sign-in is genuine, so it refuses rather than guesses. The application passes in
-its own aiohttp `ClientSession`; the library never creates, closes or reconfigures it.
+whether a sign-in is genuine, so it refuses rather than guesses.
+
+The application may pass in its own aiohttp `ClientSession` as `session=`; the library
+never closes or reconfigures a session it was given. Without one, `RelyingParty` and
+`OAuth2Client` open their own session on their first request and close it in `close()` or
+on leaving `async with`, and `discover` and `bearer_get_json` open one for the call and
+close it before they return.
 
 It also offers a plain OAuth 2.0 client (`OAuth2Client`) for providers without OpenID
 Connect, standalone discovery (`discover`) and a bearer request helper
@@ -18,45 +23,82 @@ import secrets
 
 from aiohttp import ClientSession
 
-from aiooidc.rp import OidcError, RelyingParty, generate_code_verifier
+from aiooidc.rp import (
+    ClientAuthMethod,
+    IdTokenErrorReason,
+    OidcError,
+    OidcIdTokenError,
+    Policy,
+    RelyingParty,
+    SigningAlgorithm,
+    TokenTypeHint,
+    generate_code_verifier,
+)
 
 REDIRECT_URI = "https://app.example.com/auth/callback"
 
 
-async def sign_in(session: ClientSession) -> None:
-    rp = RelyingParty(
-        session,
+async def sign_in() -> None:
+    # Without a session, the relying party opens its own and closes it on
+    # leaving the block.
+    async with RelyingParty(
         issuer="https://idp.example.com",
         client_id="my-app",
         client_secret="client-secret",
         scopes=("openid", "email"),
-    )
-
-    # 1. Send the browser to the provider; keep state, nonce and verifier.
-    state = secrets.token_urlsafe()
-    nonce = secrets.token_urlsafe()
-    verifier = generate_code_verifier()
-    url = await rp.authorization_url(
-        redirect_uri=REDIRECT_URI, state=state, nonce=nonce, code_verifier=verifier
-    )
-
-    # 2. On the callback, once the application has checked state:
-    query = {"code": "...", "iss": "https://idp.example.com"}  # from the request
-    try:
-        await rp.verify_authorization_response_issuer(query.get("iss"))
-        tokens = await rp.exchange_code(
-            code=query["code"], redirect_uri=REDIRECT_URI, code_verifier=verifier
+        # Optional: by default the method is chosen from what the provider
+        # advertises.
+        token_endpoint_auth_method=ClientAuthMethod.CLIENT_SECRET_BASIC,
+        policy=Policy(
+            allowed_algorithms=frozenset(
+                {SigningAlgorithm.RS256, SigningAlgorithm.ES256}
+            )
+        ),
+    ) as rp:
+        # 1. Send the browser to the provider. Store state, nonce and verifier
+        #    in the browser's session; each is used once.
+        state = secrets.token_urlsafe()
+        nonce = secrets.token_urlsafe()
+        verifier = generate_code_verifier()
+        url = await rp.authorization_url(
+            redirect_uri=REDIRECT_URI, state=state, nonce=nonce, code_verifier=verifier
         )
-        if tokens.id_token is None:
-            raise OidcError("The provider returned no ID token")
-        claims = await rp.verify_id_token(
-            tokens.id_token,
-            nonce=nonce,
-            access_token=tokens.access_token,
-            expected_subject=None,  # the subject of the session after a refresh
-        )
-    except OidcError:
-        ...  # the sign-in failed: refuse it
+
+        # 2. On the callback, once the application has checked state:
+        query = {"code": "...", "iss": "https://idp.example.com"}  # from the request
+        try:
+            await rp.verify_authorization_response_issuer(query.get("iss"))
+            tokens = await rp.exchange_code(
+                code=query["code"], redirect_uri=REDIRECT_URI, code_verifier=verifier
+            )
+            # exchange_code refuses a response without an ID token.
+            assert tokens.id_token is not None
+            claims = await rp.verify_id_token(
+                tokens.id_token,
+                nonce=nonce,
+                access_token=tokens.access_token,
+                expected_subject=None,  # the subject of the session after a refresh
+            )
+        except OidcIdTokenError as err:
+            if err.reason is IdTokenErrorReason.EXPIRED:
+                ...  # for example, check the server's clock
+            raise
+        except OidcError:
+            return  # the sign-in failed: refuse it
+
+        # 3. On sign-out.
+        if tokens.refresh_token is not None:
+            await rp.revoke(
+                tokens.refresh_token, token_type_hint=TokenTypeHint.REFRESH_TOKEN
+            )
+
+
+async def with_the_applications_session(session: ClientSession) -> RelyingParty:
+    # A session the application passes in is used for every request and is
+    # never closed by the library, not even by close() or async with.
+    return RelyingParty(
+        issuer="https://idp.example.com", client_id="my-app", session=session
+    )
 ```
 
 `verify_id_token` takes `nonce`, `access_token` and `expected_subject` without defaults,
@@ -65,7 +107,32 @@ subject of the session as `expected_subject`.
 
 Which error says what is part of the API: `OidcTransientError` means try again later,
 `OidcInvalidGrantError` means the grant is gone for good, `OidcConfigurationError` (also a
-`ValueError`) means a bad argument, and `OidcIdTokenError.reason` is a stable code.
+`ValueError`) means a bad argument, and `OidcIdTokenError.reason` is an
+`IdTokenErrorReason`. The fixed sets of values (`ClientAuthMethod`, `IdTokenErrorReason`,
+`SigningAlgorithm`, `TokenTypeHint`) are `StrEnum`s, so a member also equals its plain
+string.
+
+## What the application must do
+
+The library checks what the provider sends. These parts of a safe sign-in are the
+application's:
+
+- Compare the `state` of the callback with the value bound to the browser's session before
+  calling anything; refuse the callback when they differ.
+- Generate `state`, `nonce` and the code verifier with `secrets` (or
+  `generate_code_verifier`), store them per browser session, and use each only once.
+- Use a distinct redirect URI per provider. Only providers that support RFC 9207 send
+  `iss` with the code, so a shared redirect URI cannot tell the others apart.
+- Verify the ID token before using the access token.
+- After a refresh, store a returned `refresh_token` in place of the old one, and verify a
+  returned ID token with `nonce=None` and the session's subject as `expected_subject`.
+- Only pass ID tokens to `verify_id_token` that came from the token endpoint, never one
+  from the browser.
+- Never disable TLS certificate checks on the session you pass in.
+- `discover()` does not check the issuer: compare `metadata.issuer` with the issuer you
+  expect before trusting the document.
+- Add provider-specific authorization parameters (such as `prompt`, `login_hint` or
+  `access_type`) to the URL that `authorization_url` returns.
 
 ## The rules
 
@@ -73,8 +140,9 @@ Each rule links to a test that proves it.
 
 1. Every endpoint is an `https` URL with a host and without credentials or a fragment,
    including the ones from discovery; `Policy(allow_insecure_transport=True)` only widens
-   the scheme to `http`.
-   [tests/core/test_urls.py](tests/core/test_urls.py),
+   the scheme to `http`. The configured issuer also has no query.
+   [tests/core/test_urls.py](tests/core/test_urls.py) (also
+   `test_issuer_with_a_query_is_refused`),
    `test_discovery_requires_https` in
    [tests/rp/test_discovery.py](tests/rp/test_discovery.py).
 2. No request follows a redirect: it would defeat the URL rule, and a 307 from the token
@@ -92,10 +160,14 @@ Each rule links to a test that proves it.
 6. The discovery document's issuer must equal the configured issuer exactly, trailing
    slash included. `test_discovery_rejects_trailing_slash_issuer_mismatch` in
    [tests/rp/test_discovery.py](tests/rp/test_discovery.py).
-7. PKCE is always `S256`; a provider that only offers `plain` is refused.
-   `test_discovery_requires_s256_pkce_when_advertised` in
-   [tests/rp/test_discovery.py](tests/rp/test_discovery.py), `test_rfc_7636_vector` in
-   [tests/core/test_pkce_client_auth.py](tests/core/test_pkce_client_auth.py).
+7. PKCE is always `S256`; a provider that only offers `plain` is refused. A code verifier
+   must be 43 to 128 characters from `A-Z a-z 0-9 - . _ ~` (RFC 7636), checked before
+   anything is sent. `test_discovery_requires_s256_pkce_when_advertised` in
+   [tests/rp/test_discovery.py](tests/rp/test_discovery.py), `test_rfc_7636_vector` and
+   `test_code_verifier_characters` in
+   [tests/core/test_pkce_client_auth.py](tests/core/test_pkce_client_auth.py),
+   `test_exchange_code_refuses_a_bad_verifier_before_any_request` in
+   [tests/rp/test_token_endpoint.py](tests/rp/test_token_endpoint.py).
 8. The authorization response must name this issuer (RFC 9207), and must name one when
    the provider announces the parameter. `test_authorization_issuer_refused` in
    [tests/rp/test_authorization.py](tests/rp/test_authorization.py).
@@ -116,41 +188,75 @@ Each rule links to a test that proves it.
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py),
     `test_allowed_algorithms_cannot_grow` in
     [tests/core/test_policy.py](tests/core/test_policy.py).
-13. A key is only used when it is published for verifying signatures, has the key type of
-    the algorithm, and verifies only the algorithm it declares.
+13. A key is only used when it is published for verifying signatures and is bound to the
+    header's algorithm by the library itself, whatever the PyJWT version: its key type
+    fits, an EC key is on the algorithm's curve, and a key that declares an algorithm
+    declares that one. A token with a `crit` header is refused.
     `test_verify_id_token_rejects_a_key_not_published_for_signing`,
-    `test_every_algorithm_refuses_a_key_of_another_type` and
-    `test_verify_id_token_binds_the_algorithm_the_key_declares` in
+    `test_every_algorithm_refuses_a_key_of_another_type`,
+    `test_ec_key_on_another_curve_is_refused`,
+    `test_declared_algorithm_must_be_the_header_algorithm` and
+    `test_crit_header_is_malformed` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
-14. A key set entry that holds a private key, or an RSA key of fewer than 2048 bits, is
-    ignored, with a warning. `test_private_key_alone_is_ignored`,
-    `test_weak_rsa_key_alone_is_ignored` and `test_weak_rsa_key_next_to_a_good_key` in
-    [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
+14. A key set entry that holds a private key (a `d` member), or an RSA key of fewer than
+    2048 bits, is ignored, with a warning; a private key is ignored before PyJWT parses
+    it. `test_private_key_alone_is_ignored`, `test_weak_rsa_key_alone_is_ignored` and
+    `test_weak_rsa_key_next_to_a_good_key` in
+    [tests/rp/test_id_token.py](tests/rp/test_id_token.py),
+    `test_key_with_d_is_ignored_before_pyjwk_runs` in
+    [tests/core/test_jwks_id_token.py](tests/core/test_jwks_id_token.py).
 15. `aud`, `azp`, `nonce`, `exp` and `iat` are verified with a small clock-skew leeway;
     `at_hash` is verified when present (EdDSA defines no hash for it, so it is logged).
     `test_claim_failures` and `test_at_hash_for_each_digest_size` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
-16. ID token claims are held to the same strict JSON rules as every response (no lone
-    surrogate, no `NaN` or infinity), and `sub` must be a non-empty string.
-    `test_claims_must_be_strict_json` and `test_empty_subject_is_refused` in
+16. An audience besides this client is refused unless it is in `trusted_audiences`.
+    `test_untrusted_extra_audience_is_refused` and `test_trusted_audiences_accepted` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
-17. A refreshed ID token must name the subject of the session, and userinfo must describe
+17. ID token claims are held to the same strict JSON rules as every response (no lone
+    surrogate, no `NaN` or infinity), `exp`, `iat` and `nbf` must be JSON numbers (not a
+    string or a boolean), and `sub` must be a non-empty string.
+    `test_claims_must_be_strict_json`, `test_time_claims_must_be_numbers` and
+    `test_empty_subject_is_refused` in
+    [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
+18. Any error PyJWT raises while decoding ends as an `OidcIdTokenError`.
+    `test_decode_errors_outside_invalid_token_error_are_refused` in
+    [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
+19. A code exchange must return an ID token. `test_exchange_code_requires_an_id_token` in
+    [tests/rp/test_token_endpoint.py](tests/rp/test_token_endpoint.py).
+20. A refreshed ID token must name the subject of the session, and userinfo must describe
     the subject of the ID token. `test_verify_id_token_refuses_another_subject` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py),
     `test_userinfo_for_another_subject` in
     [tests/rp/test_userinfo_revocation.py](tests/rp/test_userinfo_revocation.py).
-18. An unknown key id triggers one key set refetch per cooldown window, so a forged `kid`
+21. An unknown key id triggers one key set refetch per cooldown window, so a forged `kid`
     cannot hammer the provider. `test_unknown_key_ids_refetch_once_per_window` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
-19. Client authentication prefers `client_secret_basic`, falls back to
+22. Client authentication prefers `client_secret_basic`, falls back to
     `client_secret_post` only when advertised, and fails before the secret is sent when
-    neither is. `test_token_request_rejects_unsupported_client_auth` in
-    [tests/rp/test_token_endpoint.py](tests/rp/test_token_endpoint.py).
-20. Tokens and the client secret appear in no `repr`. `test_repr_hides_the_tokens` in
+    neither is. Revocation chooses from the provider's revocation methods, or from its
+    token endpoint methods when it lists none. A configured `token_endpoint_auth_method`
+    is used at both endpoints as it is.
+    `test_token_request_rejects_unsupported_client_auth` and
+    `test_configured_auth_method_is_used_as_is` in
+    [tests/rp/test_token_endpoint.py](tests/rp/test_token_endpoint.py),
+    `test_revocation_authenticates_by_its_own_list` and
+    `test_configured_post_is_used_for_revocation` in
+    [tests/rp/test_userinfo_revocation.py](tests/rp/test_userinfo_revocation.py).
+23. A bearer request refuses, before sending, an empty access token or one with a
+    character outside `%x21-7E`. `test_bearer_get_refuses_a_token_outside_vschar` in
+    [tests/rp/test_userinfo_revocation.py](tests/rp/test_userinfo_revocation.py).
+24. Provider text in an error message is quoted, so it cannot forge a log line.
+    `test_provider_error_code_is_quoted` in
+    [tests/core/test_tokens.py](tests/core/test_tokens.py).
+25. Tokens and the client secret appear in no `repr`. `test_repr_hides_the_tokens` in
     [tests/core/test_tokens.py](tests/core/test_tokens.py),
     `test_attributes_keep_what_was_given` in
     [tests/rp/test_authorization.py](tests/rp/test_authorization.py).
-21. The library uses only a small, fixed part of aiohttp's session and response API, so
+26. A session the application passes in is never closed; one the library opens is closed
+    by `close()`, on leaving `async with`, or at the end of the call.
+    `test_a_given_session_is_never_closed` and `test_async_with_closes_the_owned_session`
+    in [tests/rp/test_session.py](tests/rp/test_session.py).
+27. The library uses only a small, fixed part of aiohttp's session and response API, so
     applications can test their sign-in with a mock session.
     [tests/test_mock_contract.py](tests/test_mock_contract.py).
 

@@ -1,6 +1,7 @@
 """Token endpoint responses."""
 
 from dataclasses import dataclass, field
+from enum import StrEnum
 from typing import Any
 
 from aiooidc._core.decoding import decode_json
@@ -10,6 +11,20 @@ from aiooidc._core.errors import (
     OidcTransientError,
 )
 from aiooidc._core.responses import is_redirect, is_transient
+
+
+class GrantType(StrEnum):
+    """The grants the token endpoint is asked for."""
+
+    AUTHORIZATION_CODE = "authorization_code"
+    REFRESH_TOKEN = "refresh_token"  # noqa: S105  # a grant type, not a secret
+
+
+class TokenTypeHint(StrEnum):
+    """What kind of token is sent for revocation (RFC 7009)."""
+
+    REFRESH_TOKEN = "refresh_token"  # noqa: S105  # a token type, not a secret
+    ACCESS_TOKEN = "access_token"  # noqa: S105  # a token type, not a secret
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -28,7 +43,9 @@ def _string_member(body: Any, name: str) -> str | None:
     return None
 
 
-def _parse_token_response(body: Any, details: dict[str, Any]) -> TokenResponse:
+def _parse_token_response(
+    body: Any, details: dict[str, Any], *, require_id_token: bool
+) -> TokenResponse:
     """Return the tokens of a successful response, or raise naming the field."""
     if not isinstance(body, dict):
         raise OidcTokenError(
@@ -56,6 +73,10 @@ def _parse_token_response(body: Any, details: dict[str, Any]) -> TokenResponse:
                 **details,
             )
         tokens[name] = value
+    if require_id_token and tokens["id_token"] is None:
+        raise OidcTokenError(
+            "Token endpoint response is invalid: id_token is required", **details
+        )
     return TokenResponse(
         access_token=access_token,
         id_token=tokens["id_token"],
@@ -64,9 +85,12 @@ def _parse_token_response(body: Any, details: dict[str, Any]) -> TokenResponse:
 
 
 def classify_token_response(
-    status: int, body: bytes, *, max_bytes: int
+    status: int, body: bytes, *, max_bytes: int, require_id_token: bool = False
 ) -> TokenResponse:
     """Return the tokens of a token endpoint response, or raise.
+
+    With ``require_id_token``, a successful response without an ID token is
+    refused, as OpenID Connect requires of the authorization code grant.
 
     The order matters: only a revoked or expired grant ends sessions, while
     another error, such as invalid_client, is a configuration problem the
@@ -99,9 +123,9 @@ def classify_token_response(
         )
     if status >= 400:
         raise OidcTokenError(
-            f"The identity provider refused the request: {error}", **details
+            f"The identity provider refused the request: {error!r}", **details
         )
     if decoded is None:
         raise OidcTokenError("Token endpoint returned invalid JSON", **details)
     # Also refuses a 200 that carries an error instead of tokens.
-    return _parse_token_response(decoded, details)
+    return _parse_token_response(decoded, details, require_id_token=require_id_token)

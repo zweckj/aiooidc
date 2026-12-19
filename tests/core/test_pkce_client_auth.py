@@ -1,6 +1,7 @@
 """PKCE, the authorization URL and client authentication."""
 
 import base64
+from typing import Any
 from urllib.parse import parse_qsl, quote_plus, unquote_plus, urlsplit
 
 import pytest
@@ -10,8 +11,17 @@ from aiooidc._core.client_auth import (
     require_client_auth_method,
     select_client_auth_method,
 )
-from aiooidc._core.pkce import build_authorization_url, compute_code_challenge
-from aiooidc.rp import OidcConfigurationError, OidcTokenError, generate_code_verifier
+from aiooidc._core.pkce import (
+    authorization_code_grant,
+    build_authorization_url,
+    compute_code_challenge,
+)
+from aiooidc.rp import (
+    ClientAuthMethod,
+    OidcConfigurationError,
+    OidcTokenError,
+    generate_code_verifier,
+)
 
 # RFC 7636 appendix B.
 RFC_VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
@@ -48,11 +58,48 @@ def test_generate_code_verifier_bounds(length: int) -> None:
         generate_code_verifier(length)
 
 
-@pytest.mark.parametrize("verifier", ["v" * 42, "v" * 129, ""])
-def test_code_challenge_bounds(verifier: str) -> None:
+UNRESERVED = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
+# Every other ASCII character, and some beyond ASCII.
+FORBIDDEN = [chr(code) for code in range(0x80) if chr(code) not in UNRESERVED] + [
+    "\u00e9",
+    "\u00a0",
+    "\u2028",
+    "\U0001f600",
+]
+
+
+def _grant(code_verifier: str) -> dict[str, str]:
+    """Return the authorization code grant for a verifier."""
+    return authorization_code_grant(
+        code="c", redirect_uri="https://app.example.com/cb", code_verifier=code_verifier
+    )
+
+
+@pytest.mark.parametrize("check", [compute_code_challenge, _grant])
+@pytest.mark.parametrize(
+    "verifier", ["v" * 42, "v" * 129, "", "v" * 43 + "\n"], ids=repr
+)
+def test_code_verifier_bounds(check: Any, verifier: str) -> None:
     """Test a verifier outside 43 to 128 characters is a ValueError."""
     with pytest.raises(ValueError, match="43"):
-        compute_code_challenge(verifier)
+        check(verifier)
+
+
+@pytest.mark.parametrize("check", [compute_code_challenge, _grant])
+@pytest.mark.parametrize("char", FORBIDDEN, ids=lambda char: f"U+{ord(char):04X}")
+def test_code_verifier_characters(check: Any, char: str) -> None:
+    """Test each character outside the unreserved set is a ValueError."""
+    with pytest.raises(ValueError, match="43"):
+        check("v" * 42 + char)
+    with pytest.raises(ValueError, match="43"):
+        check(char + "v" * 127)
+
+
+@pytest.mark.parametrize("verifier", ["v" * 43, "v" * 128, (UNRESERVED * 2)[:128]])
+def test_code_verifier_accepted(verifier: str) -> None:
+    """Test the boundary lengths and every unreserved character pass."""
+    assert compute_code_challenge(verifier)
+    assert _grant(verifier)["code_verifier"] == verifier
 
 
 def test_code_challenge_has_no_padding() -> None:
@@ -83,24 +130,28 @@ def test_build_authorization_url() -> None:
     ]
 
 
+BASIC = ClientAuthMethod.CLIENT_SECRET_BASIC
+POST = ClientAuthMethod.CLIENT_SECRET_POST
+
+
 @pytest.mark.parametrize(
     ("supported", "secret", "method"),
     [
-        ((), "s", "client_secret_basic"),
-        ((), None, "client_secret_basic"),
-        (("client_secret_basic",), "s", "client_secret_basic"),
-        (("client_secret_post", "client_secret_basic"), "s", "client_secret_basic"),
-        (("client_secret_post",), "s", "client_secret_post"),
-        (("client_secret_post",), None, "client_secret_post"),
-        (("private_key_jwt",), None, "client_secret_post"),
-        (("none",), None, "client_secret_post"),
+        ((), "s", BASIC),
+        ((), None, BASIC),
+        (("client_secret_basic",), "s", BASIC),
+        (("client_secret_post", "client_secret_basic"), "s", BASIC),
+        (("client_secret_post",), "s", POST),
+        (("client_secret_post",), None, POST),
+        (("private_key_jwt",), None, POST),
+        (("none",), None, POST),
     ],
 )
 def test_select_client_auth_method(
-    supported: tuple[str, ...], secret: str | None, method: str
+    supported: tuple[str, ...], secret: str | None, method: ClientAuthMethod
 ) -> None:
     """Test rules 1 and 2 of choosing the method."""
-    assert select_client_auth_method(supported, secret) == method
+    assert select_client_auth_method(supported, secret) is method
 
 
 @pytest.mark.parametrize("secret", ["s", ""])
@@ -125,7 +176,7 @@ def test_select_client_auth_method_refuses(secret: str) -> None:
 )
 def test_basic_auth_encoding(client_id: str, secret: str) -> None:
     """Test basic credentials are form encoded before base64 (RFC 6749 2.3.1)."""
-    form, headers = client_auth({"a": "b"}, client_id, secret, "client_secret_basic")
+    form, headers = client_auth({"a": "b"}, client_id, secret, BASIC)
 
     assert form == {"a": "b"}
     scheme, encoded = headers["Authorization"].split(" ")
@@ -140,16 +191,16 @@ def test_basic_auth_encoding(client_id: str, secret: str) -> None:
     ("method", "secret", "form", "headers"),
     [
         (
-            "client_secret_basic",
+            BASIC,
             "",
             {"a": "b"},
             {"Authorization": f"Basic {base64.b64encode(b'id:').decode()}"},
         ),
-        ("client_secret_basic", None, {"a": "b", "client_id": "id"}, {}),
-        ("client_secret_post", "", {"a": "b", "client_id": "id"}, {}),
-        ("client_secret_post", None, {"a": "b", "client_id": "id"}, {}),
+        (BASIC, None, {"a": "b", "client_id": "id"}, {}),
+        (POST, "", {"a": "b", "client_id": "id"}, {}),
+        (POST, None, {"a": "b", "client_id": "id"}, {}),
         (
-            "client_secret_post",
+            POST,
             "s",
             {"a": "b", "client_id": "id", "client_secret": "s"},
             {},
@@ -158,7 +209,7 @@ def test_basic_auth_encoding(client_id: str, secret: str) -> None:
     ids=["basic-empty", "basic-none", "post-empty", "post-none", "post-secret"],
 )
 def test_client_auth(
-    method: str,
+    method: ClientAuthMethod,
     secret: str | None,
     form: dict[str, str],
     headers: dict[str, str],
@@ -172,8 +223,18 @@ def test_client_auth(
     ) == (form, headers)
 
 
-@pytest.mark.parametrize("value", ["none", "private_key_jwt", "", None, 1])
+@pytest.mark.parametrize(
+    "value", ["none", "private_key_jwt", "", None, 1, ["client_secret_basic"]]
+)
 def test_require_client_auth_method(value: object) -> None:
-    """Test only the two literals are accepted as a configured method."""
+    """Test only the members, or their values, are accepted as a configured method."""
     with pytest.raises(OidcConfigurationError):
         require_client_auth_method(value)
+
+
+@pytest.mark.parametrize(
+    "value", [*ClientAuthMethod, *(method.value for method in ClientAuthMethod)]
+)
+def test_require_client_auth_method_returns_a_member(value: object) -> None:
+    """Test a member or its value comes back as the member."""
+    assert type(require_client_auth_method(value)) is ClientAuthMethod

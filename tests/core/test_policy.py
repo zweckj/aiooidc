@@ -5,10 +5,15 @@ from typing import Any
 
 import pytest
 
-from aiooidc.rp import DEFAULT_POLICY, OidcConfigurationError, Policy
+from aiooidc.rp import DEFAULT_POLICY, OidcConfigurationError, Policy, SigningAlgorithm
 from tests import tokens
 
 ALGORITHMS = frozenset(tokens.ALGORITHMS)
+RS256, ES256, EDDSA = (
+    SigningAlgorithm.RS256,
+    SigningAlgorithm.ES256,
+    SigningAlgorithm.EDDSA,
+)
 
 BOUNDS = {
     "leeway": (0, 300),
@@ -90,14 +95,29 @@ def test_allow_insecure_transport_is_a_bool(value: Any) -> None:
 @pytest.mark.parametrize(
     "algorithms",
     [
-        frozenset({"RS256"}),
-        frozenset({"EdDSA", "ES256"}),
-        ALGORITHMS,
+        frozenset({RS256}),
+        frozenset({EDDSA, ES256}),
+        frozenset(SigningAlgorithm),
     ],
 )
-def test_allowed_algorithms_may_shrink(algorithms: frozenset[str]) -> None:
+def test_allowed_algorithms_may_shrink(
+    algorithms: frozenset[SigningAlgorithm],
+) -> None:
     """Test a non-empty subset of the table is accepted."""
     assert Policy(allowed_algorithms=algorithms).allowed_algorithms == algorithms
+
+
+@pytest.mark.parametrize(
+    "algorithms",
+    [{"RS256"}, ["RS256", "RS256"], ("RS256",), iter(["RS256"]), {"RS256": 1}],
+    ids=["set", "list", "tuple", "iterator", "dict"],
+)
+def test_allowed_algorithms_takes_any_iterable_of_names(algorithms: Any) -> None:
+    """Test any iterable of names is stored as a frozenset of members."""
+    policy = Policy(allowed_algorithms=algorithms)
+
+    assert policy.allowed_algorithms == frozenset({SigningAlgorithm.RS256})
+    assert type(policy.allowed_algorithms) is frozenset
 
 
 @pytest.mark.parametrize(
@@ -110,13 +130,18 @@ def test_allowed_algorithms_may_shrink(algorithms: frozenset[str]) -> None:
         frozenset({"rs256"}),
         frozenset({"ES256K"}),
         frozenset({1}),
-        {"RS256"},
-        ["RS256"],
+        [],
         "RS256",
+        "",
+        None,
+        1,
     ],
     ids=repr,
 )
 def test_allowed_algorithms_cannot_grow(algorithms: Any) -> None:
-    """Test none, HMAC, unknown names, an empty set and non-frozensets are refused."""
+    """Test none, HMAC, unknown names, nothing and a non-iterable are refused.
+
+    A bare string is an iterable of one-letter names, none of them allowed.
+    """
     with pytest.raises(OidcConfigurationError, match="allowed_algorithms"):
         Policy(allowed_algorithms=algorithms)

@@ -2,6 +2,7 @@
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from enum import StrEnum
 from types import MappingProxyType
 from typing import Final
 
@@ -12,26 +13,70 @@ DISCOVERY_PATH: Final = "/.well-known/openid-configuration"
 # The only PKCE challenge method worth having; "plain" offers no protection.
 PKCE_CHALLENGE_METHOD: Final = "S256"
 
-# Only asymmetric signatures are acceptable for ID tokens. HMAC would let anyone
-# holding the client secret mint tokens, and "none" is unsigned entirely. Each
-# algorithm maps to the key type (JWK "kty") it verifies with.
-ALGORITHM_KEY_TYPES: Final[Mapping[str, str]] = MappingProxyType(
+
+class SigningAlgorithm(StrEnum):
+    """An ID token signing algorithm the library can accept.
+
+    Only asymmetric signatures: HMAC would let anyone holding the client secret
+    mint tokens, and "none" is unsigned entirely.
+    """
+
+    RS256 = "RS256"
+    RS384 = "RS384"
+    RS512 = "RS512"
+    PS256 = "PS256"
+    PS384 = "PS384"
+    PS512 = "PS512"
+    ES256 = "ES256"
+    ES384 = "ES384"
+    ES512 = "ES512"
+    EDDSA = "EdDSA"
+
+
+class KeyType(StrEnum):
+    """A JWK key type ("kty") that verifies one of the signing algorithms."""
+
+    RSA = "RSA"
+    EC = "EC"
+    OKP = "OKP"
+
+
+# Each algorithm maps to the key type it verifies with.
+ALGORITHM_KEY_TYPES: Final[Mapping[SigningAlgorithm, KeyType]] = MappingProxyType(
     {
-        "RS256": "RSA",
-        "RS384": "RSA",
-        "RS512": "RSA",
-        "PS256": "RSA",
-        "PS384": "RSA",
-        "PS512": "RSA",
-        "ES256": "EC",
-        "ES384": "EC",
-        "ES512": "EC",
-        "EdDSA": "OKP",
+        SigningAlgorithm.RS256: KeyType.RSA,
+        SigningAlgorithm.RS384: KeyType.RSA,
+        SigningAlgorithm.RS512: KeyType.RSA,
+        SigningAlgorithm.PS256: KeyType.RSA,
+        SigningAlgorithm.PS384: KeyType.RSA,
+        SigningAlgorithm.PS512: KeyType.RSA,
+        SigningAlgorithm.ES256: KeyType.EC,
+        SigningAlgorithm.ES384: KeyType.EC,
+        SigningAlgorithm.ES512: KeyType.EC,
+        SigningAlgorithm.EDDSA: KeyType.OKP,
+    }
+)
+
+
+class Curve(StrEnum):
+    """A JWK curve ("crv") that an EC signing algorithm signs on."""
+
+    P256 = "P-256"
+    P384 = "P-384"
+    P521 = "P-521"
+
+
+# RFC 7518 section 3.4: each EC algorithm signs on one curve.
+ALGORITHM_CURVES: Final[Mapping[SigningAlgorithm, Curve]] = MappingProxyType(
+    {
+        SigningAlgorithm.ES256: Curve.P256,
+        SigningAlgorithm.ES384: Curve.P384,
+        SigningAlgorithm.ES512: Curve.P521,
     }
 )
 
 # Mandatory to implement per OpenID Connect Core, assumed when discovery is silent.
-DEFAULT_ID_TOKEN_ALGORITHM: Final = "RS256"  # noqa: S105  # an algorithm name, not a secret
+DEFAULT_ID_TOKEN_ALGORITHM: Final = SigningAlgorithm.RS256
 
 _MIB = 1024 * 1024
 
@@ -48,6 +93,14 @@ _BOUNDS: Final[Mapping[str, tuple[float, float]]] = MappingProxyType(
 )
 
 
+def _signing_algorithm(name: object) -> SigningAlgorithm | None:
+    """Return the member of an algorithm name, or None for any other value."""
+    try:
+        return SigningAlgorithm(name)
+    except ValueError:
+        return None
+
+
 @dataclass(frozen=True, kw_only=True, slots=True)
 class Policy:
     """The tunables of the relying party.
@@ -56,8 +109,11 @@ class Policy:
     bounds raises OidcConfigurationError.
     """
 
-    # Can only shrink the built-in allowlist of asymmetric algorithms.
-    allowed_algorithms: frozenset[str] = field(default=frozenset(ALGORITHM_KEY_TYPES))
+    # Can only shrink the built-in allowlist of asymmetric algorithms. Any
+    # iterable of names is accepted and stored as a frozenset of members.
+    allowed_algorithms: frozenset[SigningAlgorithm] = field(
+        default=frozenset(SigningAlgorithm)
+    )
     # Tolerance for clock drift with the identity provider, 0 to 300 seconds.
     leeway: float = 30
     # For one request and the read of its body, 1 to 120 seconds.
@@ -75,18 +131,26 @@ class Policy:
 
     def __post_init__(self) -> None:
         """Refuse a value of the wrong type or outside its bounds."""
-        algorithms = self.allowed_algorithms
-        if not isinstance(algorithms, frozenset) or not algorithms:
+        try:
+            names = tuple(self.allowed_algorithms)
+        except TypeError:
+            names = ()
+        if not names:
             raise OidcConfigurationError(
-                "allowed_algorithms must be a non-empty frozenset"
+                "allowed_algorithms must be a non-empty collection of algorithm names"
             )
         if unknown := sorted(
-            repr(name) for name in algorithms if name not in ALGORITHM_KEY_TYPES
+            repr(name) for name in names if _signing_algorithm(name) is None
         ):
             raise OidcConfigurationError(
                 f"allowed_algorithms holds algorithms that are not allowed:"
                 f" {', '.join(unknown)}"
             )
+        object.__setattr__(
+            self,
+            "allowed_algorithms",
+            frozenset(SigningAlgorithm(name) for name in names),
+        )
 
         for name, (low, high) in _BOUNDS.items():
             value = getattr(self, name)

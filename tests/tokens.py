@@ -7,7 +7,9 @@ import json
 import time
 from typing import Any
 
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.asymmetric import ec, ed25519, rsa
+from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 import jwt
 from jwt.algorithms import get_default_algorithms
 
@@ -188,3 +190,22 @@ def at_hash(access_token: str, algorithm: str = "RS256") -> str:
     digest_name = {"256": "sha256", "384": "sha384", "512": "sha512"}[algorithm[-3:]]
     digest = hashlib.new(digest_name, access_token.encode()).digest()
     return _b64(digest[: len(digest) // 2])
+
+
+_EC_HASHES = {"ES256": hashes.SHA256, "ES384": hashes.SHA384, "ES512": hashes.SHA512}
+
+
+def sign_ec_on_any_curve(
+    header: dict[str, Any], payload: bytes, key: ec.EllipticCurvePrivateKey
+) -> str:
+    """Return a token signed with the digest of the header's ES algorithm.
+
+    The signature is encoded for the key's own curve, as older PyJWT encodes
+    and verifies it, whatever curve the algorithm calls for.
+    """
+    signing_input = f"{_b64(json.dumps(header).encode())}.{_b64(payload)}"
+    der = key.sign(signing_input.encode(), ec.ECDSA(_EC_HASHES[header["alg"]]()))
+    r, s = decode_dss_signature(der)
+    size = (key.curve.key_size + 7) // 8
+    signature = r.to_bytes(size, "big") + s.to_bytes(size, "big")
+    return f"{signing_input}.{_b64(signature)}"

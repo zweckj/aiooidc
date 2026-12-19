@@ -7,8 +7,14 @@ from typing import Any
 
 from aiohttp import ClientSession
 
-from aiooidc._core.client_auth import client_auth, select_client_auth_method
+from aiooidc._core.client_auth import (
+    ClientAuthMethod,
+    client_auth,
+    require_client_auth_method,
+    select_client_auth_method,
+)
 from aiooidc._core.errors import (
+    IdTokenErrorReason,
     OidcAuthorizationResponseError,
     OidcConfigurationError,
     OidcError,
@@ -28,35 +34,37 @@ from aiooidc._core.pkce import (
     pkce_parameters,
 )
 from aiooidc._core.policy import DEFAULT_POLICY, DISCOVERY_PATH, Policy
-from aiooidc._core.tokens import TokenResponse
-from aiooidc._core.urls import require_url
+from aiooidc._core.tokens import GrantType, TokenResponse, TokenTypeHint
+from aiooidc._core.urls import require_issuer, require_url
 from aiooidc.rp._discovery import fetch_provider_metadata
 from aiooidc.rp._http import bearer_get, get_json, post_revocation, post_token_request
+from aiooidc.rp._session import SessionOwner
 
 
-def _require_aliases(issuer_aliases: Collection[str]) -> frozenset[str]:
-    """Return the issuer aliases, each of which has to be a non-empty string."""
-    # A bare string would make every one of its characters an alias.
-    if isinstance(issuer_aliases, (str, bytes)):
+def _require_strings(values: Collection[str], name: str) -> frozenset[str]:
+    """Return an argument of non-empty strings, such as the issuer aliases."""
+    # A bare string would make every one of its characters an entry.
+    if isinstance(values, (str, bytes)):
         raise OidcConfigurationError(
-            "issuer_aliases must be a collection of strings, not a string"
+            f"{name} must be a collection of strings, not a string"
         )
-    aliases = tuple(issuer_aliases)
-    if not all(isinstance(alias, str) and alias for alias in aliases):
-        raise OidcConfigurationError("issuer_aliases must be non-empty strings")
-    return frozenset(aliases)
+    entries = tuple(values)
+    if not all(isinstance(entry, str) and entry for entry in entries):
+        raise OidcConfigurationError(f"{name} must be non-empty strings")
+    return frozenset(entries)
 
 
-class RelyingParty:
+class RelyingParty(SessionOwner):
     """Sign users in at one OpenID Connect provider.
 
-    The session is the application's: it is never created, closed or
-    reconfigured here. No request is made until a method needs the provider.
+    A session the application passes in is never closed or reconfigured
+    here. Without one, the relying party opens its own on the first request;
+    close it with close() or by using the relying party with ``async with``.
+    No request is made until a method needs the provider.
     """
 
     def __init__(
         self,
-        session: ClientSession,
         *,
         issuer: str,
         client_id: str,
@@ -64,11 +72,20 @@ class RelyingParty:
         discovery_url: str | None = None,
         scopes: Sequence[str] = ("openid",),
         issuer_aliases: Collection[str] = (),
+        trusted_audiences: Collection[str] = (),
+        token_endpoint_auth_method: ClientAuthMethod | None = None,
         policy: Policy = DEFAULT_POLICY,
+        session: ClientSession | None = None,
     ) -> None:
-        """Initialize the relying party, refusing a bad argument."""
+        """Initialize the relying party, refusing a bad argument.
+
+        ``trusted_audiences`` are the other clients an ID token may name in
+        its audience besides this one. ``token_endpoint_auth_method`` fixes
+        how the client authenticates at the token and revocation endpoints;
+        None chooses from the methods the provider advertises.
+        """
         allow_http = policy.allow_insecure_transport
-        require_url(issuer, "issuer", allow_http=allow_http)
+        require_issuer(issuer, allow_http=allow_http)
         self._discovery_url = require_url(
             discovery_url or f"{issuer.rstrip('/')}{DISCOVERY_PATH}",
             "discovery_url",
@@ -77,9 +94,17 @@ class RelyingParty:
         self._scopes = tuple(scopes)
         if "openid" not in self._scopes:
             raise OidcConfigurationError("scopes must include openid")
-        self._issuer_aliases = _require_aliases(issuer_aliases)
+        self._issuer_aliases = _require_strings(issuer_aliases, "issuer_aliases")
+        self._trusted_audiences = _require_strings(
+            trusted_audiences, "trusted_audiences"
+        )
+        self._token_endpoint_auth_method = (
+            None
+            if token_endpoint_auth_method is None
+            else require_client_auth_method(token_endpoint_auth_method)
+        )
 
-        self._session = session
+        super().__init__(session)
         self._issuer = issuer
         self._client_id = client_id
         self._client_secret = client_secret
@@ -120,6 +145,16 @@ class RelyingParty:
         return self._issuer_aliases
 
     @property
+    def trusted_audiences(self) -> frozenset[str]:
+        """Return the other audiences an ID token may name besides this client."""
+        return self._trusted_audiences
+
+    @property
+    def token_endpoint_auth_method(self) -> ClientAuthMethod | None:
+        """Return the configured client authentication method, if any."""
+        return self._token_endpoint_auth_method
+
+    @property
     def policy(self) -> Policy:
         """Return the policy."""
         return self._policy
@@ -137,7 +172,7 @@ class RelyingParty:
                 return self._metadata
 
             metadata = await fetch_provider_metadata(
-                self._session,
+                self._client_session(),
                 self._discovery_url,
                 expected_issuer=self._issuer,
                 policy=self._policy,
@@ -184,38 +219,56 @@ class RelyingParty:
     async def exchange_code(
         self, *, code: str, redirect_uri: str, code_verifier: str
     ) -> TokenResponse:
-        """Exchange an authorization code for tokens."""
+        """Exchange an authorization code for tokens.
+
+        A response without an ID token is refused with OidcTokenError. A bad
+        code verifier is a ValueError, raised before anything is sent.
+        """
         return await self._token_request(
             authorization_code_grant(
                 code=code, redirect_uri=redirect_uri, code_verifier=code_verifier
-            )
+            ),
+            require_id_token=True,
         )
 
     async def refresh(self, refresh_token: str) -> TokenResponse:
         """Exchange a refresh token for a fresh set of tokens."""
         return await self._token_request(
-            {"grant_type": "refresh_token", "refresh_token": refresh_token}
+            {
+                "grant_type": GrantType.REFRESH_TOKEN.value,
+                "refresh_token": refresh_token,
+            },
+            require_id_token=False,
         )
 
     def _client_auth(
-        self, metadata: ProviderMetadata, data: dict[str, str]
+        self, data: dict[str, str], supported: tuple[str, ...]
     ) -> tuple[dict[str, str], dict[str, str]]:
-        """Return the form and headers that authenticate us as the client."""
-        method = select_client_auth_method(
-            metadata.token_endpoint_auth_methods_supported, self._client_secret
+        """Return the form and headers that authenticate us as the client.
+
+        A configured method is used as it is; otherwise one is chosen from
+        the methods the endpoint supports.
+        """
+        method = self._token_endpoint_auth_method or select_client_auth_method(
+            supported, self._client_secret
         )
         return client_auth(data, self._client_id, self._client_secret, method)
 
-    async def _token_request(self, data: dict[str, str]) -> TokenResponse:
+    async def _token_request(
+        self, data: dict[str, str], *, require_id_token: bool
+    ) -> TokenResponse:
         """Post to the token endpoint and parse the response."""
         metadata = await self.metadata()
-        form, headers = self._client_auth(metadata, data)
+        form, headers = self._client_auth(
+            data, metadata.token_endpoint_auth_methods_supported
+        )
         return await post_token_request(
-            self._session,
+            self._client_session(),
             metadata.token_endpoint,
             form,
             headers=headers,
             policy=self._policy,
+            require_id_token=require_id_token,
         )
 
     async def userinfo(
@@ -231,7 +284,7 @@ class RelyingParty:
             return None
 
         body = await bearer_get(
-            self._session,
+            self._client_session(),
             metadata.userinfo_endpoint,
             access_token,
             headers=None,
@@ -243,7 +296,7 @@ class RelyingParty:
         if body["sub"] != subject:
             raise OidcIdTokenError(
                 "Userinfo response describes a different subject",
-                reason="userinfo_subject_mismatch",
+                reason=IdTokenErrorReason.USERINFO_SUBJECT_MISMATCH,
             )
         return body
 
@@ -251,12 +304,13 @@ class RelyingParty:
         self,
         token: str,
         *,
-        token_type_hint: str | None = "refresh_token",  # noqa: S107  # a hint, not a secret
+        token_type_hint: TokenTypeHint | None = TokenTypeHint.REFRESH_TOKEN,
     ) -> bool:
         """Ask the provider to revoke a token (RFC 7009).
 
         Returns True when the endpoint accepted it and False when the provider
-        has no revocation endpoint; raises otherwise.
+        has no revocation endpoint; raises otherwise. A token_type_hint of
+        None is not sent.
         """
         metadata = await self.metadata()
         if not metadata.revocation_endpoint:
@@ -264,10 +318,16 @@ class RelyingParty:
 
         data = {"token": token}
         if token_type_hint is not None:
-            data["token_type_hint"] = token_type_hint
-        form, headers = self._client_auth(metadata, data)
+            # The plain string: the form holds str values only.
+            data["token_type_hint"] = str(token_type_hint)
+        # RFC 8414 section 2: absent, the token endpoint's methods apply.
+        form, headers = self._client_auth(
+            data,
+            metadata.revocation_endpoint_auth_methods_supported
+            or metadata.token_endpoint_auth_methods_supported,
+        )
         return await post_revocation(
-            self._session,
+            self._client_session(),
             metadata.revocation_endpoint,
             form,
             headers=headers,
@@ -304,6 +364,7 @@ class RelyingParty:
             client_id=self._client_id,
             issuer=self._issuer,
             issuer_aliases=self._issuer_aliases,
+            trusted_audiences=self._trusted_audiences,
             leeway=self._policy.leeway,
             nonce=nonce,
             access_token=access_token,
@@ -324,7 +385,8 @@ class RelyingParty:
 
         if key is None:
             raise OidcIdTokenError(
-                f"No key {kid!r} in the provider key set", reason="unknown_key"
+                f"No key {kid!r} in the provider key set",
+                reason=IdTokenErrorReason.UNKNOWN_KEY,
             )
         check_key_use(key, kid)
         return key
@@ -341,7 +403,7 @@ class RelyingParty:
             ):
                 metadata = await self.metadata()
                 document = await get_json(
-                    self._session,
+                    self._client_session(),
                     metadata.jwks_uri,
                     what="key set",
                     policy=self._policy,

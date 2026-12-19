@@ -183,3 +183,39 @@ def test_repr_hides_the_tokens() -> None:
     )
 
     assert "secret" not in repr(tokens)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [OK, OK | {"id_token": None}],
+    ids=["absent", "null"],
+)
+def test_id_token_required(body: dict[str, Any]) -> None:
+    """Test a required ID token that is absent or null is a token error."""
+    with pytest.raises(OidcTokenError, match="id_token") as err:
+        classify_token_response(200, _body(body), max_bytes=CAP, require_id_token=True)
+
+    assert type(err.value) is OidcTokenError
+    assert err.value.status == 200
+    assert "at" not in str(err.value).split()
+
+
+def test_id_token_not_required_by_default() -> None:
+    """Test the ID token stays optional unless required."""
+    assert classify_token_response(200, _body(OK), max_bytes=CAP) == TokenResponse(
+        access_token="at"
+    )
+    assert classify_token_response(
+        200, _body(OK | {"id_token": "id"}), max_bytes=CAP, require_id_token=True
+    ) == TokenResponse(access_token="at", id_token="id")
+
+
+def test_provider_error_code_is_quoted() -> None:
+    """Test the provider's error code appears quoted in the message."""
+    with pytest.raises(OidcTokenError) as err:
+        classify_token_response(
+            400, _body({"error": "invalid_client\nforged log line"}), max_bytes=CAP
+        )
+
+    assert "'invalid_client\\nforged log line'" in str(err.value)
+    assert "\n" not in str(err.value)

@@ -1,6 +1,6 @@
 """Fixtures: the session, the fake provider over TLS and plain HTTP, the clock."""
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Iterator
 import ssl
 import time
 from typing import Any
@@ -9,9 +9,32 @@ from aiohttp import ClientSession, TCPConnector
 import pytest
 import trustme
 
-from aiooidc.rp import RelyingParty, _relying_party
+from aiooidc.rp import RelyingParty, _relying_party, _session
 from tests.provider import FakeProvider
 from tests.tokens import CLIENT_ID
+
+
+@pytest.fixture(autouse=True)
+def owned_sessions(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[ClientSession]]:
+    """Record every session the library creates, and fail a test that leaks one.
+
+    aiohttp only warns about an unclosed session when it is collected, which
+    may be after the test; this checks at the end of each test instead.
+    """
+    sessions: list[ClientSession] = []
+    real = _session.ClientSession
+
+    def create(*args: Any, **kwargs: Any) -> ClientSession:
+        # A session with aiohttp's default settings.
+        assert not args
+        assert not kwargs
+        created = real()
+        sessions.append(created)
+        return created
+
+    monkeypatch.setattr(_session, "ClientSession", create)
+    yield sessions
+    assert all(created.closed for created in sessions), "a test leaked a session"
 
 
 @pytest.fixture(scope="session")
@@ -66,7 +89,9 @@ def make_rp(
     session: ClientSession, provider: FakeProvider, **kwargs: Any
 ) -> RelyingParty:
     """Return a relying party for a fake provider."""
-    return RelyingParty(session, issuer=provider.issuer, client_id=CLIENT_ID, **kwargs)
+    return RelyingParty(
+        session=session, issuer=provider.issuer, client_id=CLIENT_ID, **kwargs
+    )
 
 
 @pytest.fixture

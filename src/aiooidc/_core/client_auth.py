@@ -2,27 +2,27 @@
 
 import base64
 from collections.abc import Collection, Mapping
-from typing import Literal
+from enum import StrEnum
 from urllib.parse import quote_plus
 
 from aiooidc._core.errors import OidcConfigurationError, OidcTokenError
 
-type ClientAuthMethod = Literal["client_secret_basic", "client_secret_post"]
 
-CLIENT_AUTH_METHODS: tuple[ClientAuthMethod, ...] = (
-    "client_secret_basic",
-    "client_secret_post",
-)
+class ClientAuthMethod(StrEnum):
+    """How the client authenticates at the token and revocation endpoints."""
+
+    CLIENT_SECRET_BASIC = "client_secret_basic"  # noqa: S105  # a method name, not a secret
+    CLIENT_SECRET_POST = "client_secret_post"  # noqa: S105  # a method name, not a secret
 
 
 def require_client_auth_method(value: object) -> ClientAuthMethod:
     """Return a configured authentication method, refusing any other value."""
-    for method in CLIENT_AUTH_METHODS:
-        if value == method:
-            return method
-    raise OidcConfigurationError(
-        "token_endpoint_auth_method must be client_secret_basic or client_secret_post"
-    )
+    try:
+        return ClientAuthMethod(value)
+    except ValueError:
+        raise OidcConfigurationError(
+            f"token_endpoint_auth_method must be one of: {', '.join(ClientAuthMethod)}"
+        ) from None
 
 
 def select_client_auth_method(
@@ -34,10 +34,10 @@ def select_client_auth_method(
     client_secret_post only when advertised or when there is no secret. An
     explicitly unsupported method fails before the secret is sent.
     """
-    if not supported or "client_secret_basic" in supported:
-        return "client_secret_basic"
-    if "client_secret_post" in supported or client_secret is None:
-        return "client_secret_post"
+    if not supported or ClientAuthMethod.CLIENT_SECRET_BASIC in supported:
+        return ClientAuthMethod.CLIENT_SECRET_BASIC
+    if ClientAuthMethod.CLIENT_SECRET_POST in supported or client_secret is None:
+        return ClientAuthMethod.CLIENT_SECRET_POST
     raise OidcTokenError(
         "The provider offers no supported client authentication method"
     )
@@ -50,7 +50,7 @@ def client_auth(
     method: ClientAuthMethod,
 ) -> tuple[dict[str, str], dict[str, str]]:
     """Return the form and the headers that authenticate the client."""
-    if method == "client_secret_basic" and client_secret is not None:
+    if method == ClientAuthMethod.CLIENT_SECRET_BASIC and client_secret is not None:
         # RFC 6749 section 2.3.1 requires form encoding before base64.
         credentials = (
             f"{quote_plus(client_id, safe='')}:{quote_plus(client_secret, safe='')}"
