@@ -20,7 +20,7 @@ BOUNDS = {
 }
 
 
-def test_defaults_are_home_assistants() -> None:
+def test_documented_defaults() -> None:
     """Test the documented defaults."""
     assert Policy() == DEFAULT_POLICY
     assert dataclasses.asdict(DEFAULT_POLICY) == {
