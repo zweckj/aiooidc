@@ -1,0 +1,124 @@
+"""Key sets: parsing, key selection and the key use check."""
+
+from dataclasses import dataclass
+import logging
+from typing import Any
+
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, ed25519, rsa
+import jwt
+
+from aiooidc._core.errors import OidcIdTokenError
+
+_LOGGER = logging.getLogger(__name__)
+
+# Shorter RSA keys can be factored with feasible effort; PyJWT only warns.
+MIN_RSA_KEY_BITS = 2048
+
+_PRIVATE_KEY_TYPES = (
+    rsa.RSAPrivateKey,
+    ec.EllipticCurvePrivateKey,
+    ed25519.Ed25519PrivateKey,
+    ed448.Ed448PrivateKey,
+)
+
+# What jwt.PyJWK raises for a malformed key. PyJWTError and ValueError are the
+# documented ones; the others escape for some hostile members (an "alg" that is
+# a list, an "oct" key without "k", "alg": "none", and on older PyJWT a member
+# of the wrong type), and one bad key must not take the whole set down.
+_MALFORMED_KEY_ERRORS = (
+    jwt.PyJWTError,
+    ValueError,
+    TypeError,
+    KeyError,
+    NotImplementedError,
+)
+
+
+@dataclass(frozen=True, slots=True)
+class SigningKey:
+    """A key of the key set: the JWK as published, and the key PyJWT built from it."""
+
+    raw: dict[str, Any]
+    jwk: jwt.PyJWK
+
+
+def _is_well_formed(key: Any) -> bool:
+    """Return if a JWK is an object whose optional use and key_ops are well formed.
+
+    A member set to null is malformed, not absent.
+    """
+    if not isinstance(key, dict):
+        return False
+    if "use" in key and not isinstance(key["use"], str):
+        return False
+    return "key_ops" not in key or (
+        isinstance(key_ops := key["key_ops"], list)
+        and all(isinstance(op, str) for op in key_ops)
+    )
+
+
+def parse_key_set(document: Any) -> tuple[SigningKey, ...]:
+    """Return the usable keys of a key set, ignoring malformed keys one by one."""
+    if not isinstance(document, dict) or not isinstance(document.get("keys"), list):
+        raise OidcIdTokenError(
+            "Provider key set is not a JWKS object", reason="key_set_invalid"
+        )
+
+    parsed: list[SigningKey] = []
+    for index, key in enumerate(document["keys"]):
+        if not _is_well_formed(key):
+            _LOGGER.debug("Ignoring malformed JWK at index %d", index)
+            continue
+        try:
+            jwk = jwt.PyJWK(key)
+        except _MALFORMED_KEY_ERRORS as err:
+            # The error text may quote the key, so only its class is logged.
+            _LOGGER.debug(
+                "Ignoring unusable JWK at index %d: %s", index, type(err).__name__
+            )
+            continue
+        if isinstance(jwk.key, _PRIVATE_KEY_TYPES):
+            _LOGGER.warning(
+                "Ignoring JWK at index %d of the provider key set: it holds a"
+                " private key, which a provider must never publish",
+                index,
+            )
+            continue
+        if (
+            isinstance(jwk.key, rsa.RSAPublicKey)
+            and jwk.key.key_size < MIN_RSA_KEY_BITS
+        ):
+            _LOGGER.warning(
+                "Ignoring JWK at index %d of the provider key set: its RSA key"
+                " has %d bits, fewer than the %d required",
+                index,
+                jwk.key.key_size,
+                MIN_RSA_KEY_BITS,
+            )
+            continue
+        parsed.append(SigningKey(key, jwk))
+
+    if not parsed:
+        raise OidcIdTokenError(
+            "Provider key set has no usable key", reason="key_set_invalid"
+        )
+    return tuple(parsed)
+
+
+def select_key(keys: tuple[SigningKey, ...], kid: Any) -> SigningKey | None:
+    """Return the key for a header kid; a set of one key does not have to label it."""
+    if kid is not None:
+        return next((key for key in keys if key.jwk.key_id == kid), None)
+    return keys[0] if len(keys) == 1 else None
+
+
+def check_key_use(key: SigningKey, kid: Any) -> None:
+    """Refuse a key the provider did not publish for verifying signatures."""
+    raw = key.raw
+    if ("use" in raw and raw["use"] != "sig") or (
+        "key_ops" in raw and "verify" not in raw["key_ops"]
+    ):
+        raise OidcIdTokenError(
+            f"Key {kid!r} is not published for verifying signatures",
+            reason="key_not_for_signatures",
+        )

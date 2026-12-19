@@ -1,0 +1,300 @@
+"""Construction, the authorization URL and the authorization response issuer."""
+
+from typing import Any
+from urllib.parse import parse_qsl, urlsplit
+
+from aiohttp import ClientSession
+import pytest
+
+from aiooidc.rp import (
+    OidcAuthorizationResponseError,
+    OidcConfigurationError,
+    OidcError,
+    OidcTransientError,
+    Policy,
+    RelyingParty,
+)
+from tests.conftest import make_rp
+from tests.provider import DISCOVERY_PATH, FakeProvider, Reply
+from tests.tokens import CLIENT_ID
+
+ISSUER = "https://idp.example.com"
+REDIRECT_URI = "https://app.example.com/auth/login_callback"
+CODE_VERIFIER = "v" * 43
+# RFC 7636 appendix B.
+RFC_VERIFIER = "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+RFC_CHALLENGE = "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+
+def test_oidc_client_requires_an_https_issuer(session: ClientSession) -> None:
+    """Test the client refuses an issuer reached over plain HTTP."""
+    with pytest.raises(OidcConfigurationError, match="issuer"):
+        RelyingParty(session, issuer="http://idp.example.com", client_id=CLIENT_ID)
+
+
+def test_oidc_client_uses_a_given_discovery_url(session: ClientSession) -> None:
+    """Test a client may fetch discovery from elsewhere than its issuer."""
+    client = RelyingParty(
+        session,
+        issuer=ISSUER,
+        client_id=CLIENT_ID,
+        discovery_url="https://discovery.example.com/openid-configuration",
+    )
+
+    assert client.discovery_url == "https://discovery.example.com/openid-configuration"
+
+    with pytest.raises(OidcConfigurationError, match="discovery_url"):
+        RelyingParty(
+            session,
+            issuer=ISSUER,
+            client_id=CLIENT_ID,
+            discovery_url="http://discovery.example.com/openid-configuration",
+        )
+
+
+@pytest.mark.parametrize(
+    ("supported", "iss"),
+    [
+        pytest.param(False, None, id="not-sent"),
+        pytest.param(True, "ISSUER", id="sent"),
+        pytest.param(False, "ISSUER", id="sent-unannounced"),
+    ],
+)
+async def test_authorization_issuer_accepted(
+    session: ClientSession, provider: FakeProvider, *, supported: bool, iss: str | None
+) -> None:
+    """Test a response naming this issuer, or none when it isn't announced, passes."""
+    provider.serve_discovery(authorization_response_iss_parameter_supported=supported)
+    client = make_rp(session, provider)
+
+    await client.verify_authorization_response_issuer(
+        provider.issuer if iss == "ISSUER" else iss
+    )
+
+
+@pytest.mark.parametrize(
+    ("supported", "iss"),
+    [
+        pytest.param(True, None, id="missing"),
+        pytest.param(False, "https://other-idp.example.com", id="other-issuer"),
+    ],
+)
+async def test_authorization_issuer_refused(
+    session: ClientSession, provider: FakeProvider, *, supported: bool, iss: str | None
+) -> None:
+    """Test a code that another identity provider sent back is refused (RFC 9207)."""
+    provider.serve_discovery(authorization_response_iss_parameter_supported=supported)
+    client = make_rp(session, provider)
+
+    with pytest.raises(OidcAuthorizationResponseError):
+        await client.verify_authorization_response_issuer(iss)
+
+
+def test_attributes_keep_what_was_given(session: ClientSession) -> None:
+    """Test the read-only attributes keep what was given, and repr hides the secret."""
+    client = RelyingParty(
+        session,
+        issuer="HTTPS://Idp.example.com/a",
+        client_id=CLIENT_ID,
+        client_secret="s3cret",
+        scopes=["openid", "email"],
+        issuer_aliases=["idp.example.com"],
+    )
+
+    assert client.issuer == "HTTPS://Idp.example.com/a"
+    assert client.client_id == CLIENT_ID
+    assert client.discovery_url == (
+        "HTTPS://Idp.example.com/a/.well-known/openid-configuration"
+    )
+    assert client.scopes == ("openid", "email")
+    assert client.issuer_aliases == frozenset({"idp.example.com"})
+    assert client.policy == Policy()
+    assert "s3cret" not in repr(client)
+
+
+async def test_construction_makes_no_request(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test building a relying party sends nothing to the provider."""
+    make_rp(session, provider)
+
+    assert not provider.requests
+
+
+def test_attributes_are_read_only(session: ClientSession) -> None:
+    """Test the public attributes cannot be set."""
+    client = RelyingParty(session, issuer=ISSUER, client_id=CLIENT_ID)
+
+    with pytest.raises(AttributeError):
+        client.issuer = "https://evil.example.com"  # ty: ignore[invalid-assignment]  # the point of the test
+
+
+@pytest.mark.parametrize("discovery_url", [None, ""])
+def test_discovery_url_default(
+    session: ClientSession, discovery_url: str | None
+) -> None:
+    """Test discovery_url defaults to the well-known path when None or empty."""
+    client = RelyingParty(
+        session, issuer=f"{ISSUER}/", client_id=CLIENT_ID, discovery_url=discovery_url
+    )
+
+    assert client.discovery_url == f"{ISSUER}/.well-known/openid-configuration"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        pytest.param({"issuer": "https://"}, "issuer", id="issuer-without-host"),
+        pytest.param({"issuer": 1}, "issuer", id="issuer-not-a-string"),
+        pytest.param(
+            {"discovery_url": "https://idp.example.com/x#y"},
+            "discovery_url",
+            id="discovery-url-fragment",
+        ),
+        pytest.param({"scopes": ("email",)}, "openid", id="scopes-without-openid"),
+        pytest.param({"scopes": "openid"}, "openid", id="scopes-a-string"),
+        pytest.param({"issuer_aliases": ("",)}, "issuer_aliases", id="alias-empty"),
+        pytest.param({"issuer_aliases": (1,)}, "issuer_aliases", id="alias-number"),
+        pytest.param(
+            {"issuer_aliases": "accounts.example.com"},
+            "issuer_aliases",
+            id="aliases-a-string",
+        ),
+    ],
+)
+def test_construction_refuses_bad_arguments(
+    session: ClientSession, kwargs: dict[str, Any], match: str
+) -> None:
+    """Test each bad constructor argument raises OidcConfigurationError."""
+    arguments: dict[str, Any] = {"issuer": ISSUER, "client_id": CLIENT_ID} | kwargs
+
+    with pytest.raises(OidcConfigurationError, match=match) as err:
+        RelyingParty(session, **arguments)
+
+    assert isinstance(err.value, ValueError)
+    assert isinstance(err.value, OidcError)
+
+
+def test_insecure_issuer_allowed_by_policy(session: ClientSession) -> None:
+    """Test an http issuer is allowed with insecure transport."""
+    client = RelyingParty(
+        session,
+        issuer="http://idp.example.com",
+        client_id=CLIENT_ID,
+        policy=Policy(allow_insecure_transport=True),
+    )
+
+    assert client.discovery_url == (
+        "http://idp.example.com/.well-known/openid-configuration"
+    )
+
+
+def _query(url: str) -> list[tuple[str, str]]:
+    """Return the query parameters of a URL in order."""
+    return parse_qsl(urlsplit(url).query)
+
+
+async def test_authorization_url(rp: RelyingParty, idp: FakeProvider) -> None:
+    """Test the parameters, their order, the scope, the nonce and the challenge."""
+    url = await rp.authorization_url(
+        redirect_uri=REDIRECT_URI,
+        state="the-state",
+        nonce="the-nonce",
+        code_verifier=RFC_VERIFIER,
+    )
+
+    assert url.startswith(f"{idp.issuer}/authorize?")
+    assert _query(url) == [
+        ("response_type", "code"),
+        ("client_id", CLIENT_ID),
+        ("redirect_uri", REDIRECT_URI),
+        ("state", "the-state"),
+        ("scope", "openid"),
+        ("nonce", "the-nonce"),
+        ("code_challenge", RFC_CHALLENGE),
+        ("code_challenge_method", "S256"),
+    ]
+
+
+async def test_authorization_url_scopes(
+    session: ClientSession, idp: FakeProvider
+) -> None:
+    """Test the scopes are joined by a space."""
+    client = make_rp(
+        session,
+        idp,
+        scopes=("openid", "profile", "email"),
+    )
+
+    url = await client.authorization_url(
+        redirect_uri=REDIRECT_URI, state="s", nonce="n", code_verifier=CODE_VERIFIER
+    )
+
+    assert dict(_query(url))["scope"] == "openid profile email"
+
+
+async def test_authorization_url_keeps_the_endpoint_query(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a query on the endpoint is kept and a same-named parameter replaced."""
+    provider.serve_discovery(
+        authorization_endpoint=provider.url("/authorize?prompt=login&client_id=old")
+    )
+    client = make_rp(session, provider)
+
+    url = await client.authorization_url(
+        redirect_uri=REDIRECT_URI, state="s", nonce="n", code_verifier=CODE_VERIFIER
+    )
+
+    assert _query(url)[:3] == [
+        ("prompt", "login"),
+        ("client_id", CLIENT_ID),
+        ("response_type", "code"),
+    ]
+
+
+async def test_authorization_url_fetches_metadata_first(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a bad verifier on an unreachable provider is the discovery error."""
+    provider.reply("GET", DISCOVERY_PATH, Reply(status=503))
+    client = make_rp(session, provider)
+
+    with pytest.raises(OidcTransientError):
+        await client.authorization_url(
+            redirect_uri=REDIRECT_URI, state="s", nonce="n", code_verifier="short"
+        )
+
+
+async def test_authorization_url_refuses_a_bad_verifier(rp: RelyingParty) -> None:
+    """Test a verifier outside 43 to 128 characters is a ValueError."""
+    with pytest.raises(ValueError, match="43"):
+        await rp.authorization_url(
+            redirect_uri=REDIRECT_URI, state="s", nonce="n", code_verifier="short"
+        )
+
+
+async def test_authorization_issuer_alias_accepted(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test an alias is accepted as the RFC 9207 iss, without a metadata fetch."""
+    client = make_rp(
+        session,
+        provider,
+        issuer_aliases=("accounts.example.com",),
+    )
+
+    await client.verify_authorization_response_issuer("accounts.example.com")
+
+    assert not provider.requests
+
+
+async def test_authorization_issuer_needs_metadata_when_missing(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a missing iss on an unreachable provider is the discovery error."""
+    provider.reply("GET", DISCOVERY_PATH, Reply(status=503))
+    client = make_rp(session, provider)
+
+    with pytest.raises(OidcTransientError):
+        await client.verify_authorization_response_issuer(None)

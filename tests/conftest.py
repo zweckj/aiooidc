@@ -1,0 +1,99 @@
+"""Fixtures: the session, the fake provider over TLS and plain HTTP, the clock."""
+
+from collections.abc import AsyncIterator
+import ssl
+import time
+from typing import Any
+
+from aiohttp import ClientSession, TCPConnector
+import pytest
+import trustme
+
+from aiooidc.rp import RelyingParty, _relying_party
+from tests.provider import FakeProvider
+from tests.tokens import CLIENT_ID
+
+
+@pytest.fixture(scope="session")
+def tls_ca() -> trustme.CA:
+    """Return the certificate authority the test session trusts."""
+    return trustme.CA()
+
+
+@pytest.fixture
+def client_tls(tls_ca: trustme.CA) -> ssl.SSLContext:
+    """Return a client TLS context that trusts the fake provider's certificate."""
+    context = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    tls_ca.configure_trust(context)
+    return context
+
+
+@pytest.fixture
+async def session(client_tls: ssl.SSLContext) -> AsyncIterator[ClientSession]:
+    """Return a real session that trusts the fake provider's certificate."""
+    async with ClientSession(connector=TCPConnector(ssl=client_tls)) as client_session:
+        yield client_session
+
+
+@pytest.fixture
+async def provider(tls_ca: trustme.CA) -> AsyncIterator[FakeProvider]:
+    """Return a fake provider served over HTTPS, as the default policy needs."""
+    context = ssl.create_default_context(ssl.Purpose.CLIENT_AUTH)
+    tls_ca.issue_cert("127.0.0.1").configure_cert(context)
+    fake = FakeProvider()
+    await fake.start(context)
+    yield fake
+    await fake.close()
+
+
+@pytest.fixture
+async def http_provider() -> AsyncIterator[FakeProvider]:
+    """Return a fake provider served over plain HTTP."""
+    fake = FakeProvider()
+    await fake.start(None)
+    yield fake
+    await fake.close()
+
+
+@pytest.fixture
+def idp(provider: FakeProvider) -> FakeProvider:
+    """Return a provider that serves the default discovery document and key set."""
+    provider.serve_openid()
+    return provider
+
+
+def make_rp(
+    session: ClientSession, provider: FakeProvider, **kwargs: Any
+) -> RelyingParty:
+    """Return a relying party for a fake provider."""
+    return RelyingParty(session, issuer=provider.issuer, client_id=CLIENT_ID, **kwargs)
+
+
+@pytest.fixture
+def rp(session: ClientSession, idp: FakeProvider) -> RelyingParty:
+    """Return a relying party for the default provider."""
+    return make_rp(session, idp)
+
+
+class Clock:
+    """The time the caches see; PyJWT keeps its own, so tokens do not expire."""
+
+    def __init__(self) -> None:
+        """Start at the real time."""
+        self.now = time.time()
+
+    def time(self) -> float:
+        """Return the current time."""
+        return self.now
+
+    def tick(self, seconds: float) -> None:
+        """Move time forward."""
+        self.now += seconds
+
+
+@pytest.fixture
+def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
+    """Replace the clock of the relying party's caches."""
+    fake = Clock()
+    monkeypatch.setattr(_relying_party, "time", fake)
+    return fake
