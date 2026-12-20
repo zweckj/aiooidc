@@ -55,13 +55,13 @@ ROWS = [
         OidcInvalidGrantError,
         id="5-200-tokens",
     ),
-    # 6: status >= 400 and no string error.
-    pytest.param(400, b"<html>", OidcInvalidGrantError, id="6-not-json"),
-    pytest.param(401, _body({}), OidcInvalidGrantError, id="6-no-error"),
-    pytest.param(400, _body(["error"]), OidcInvalidGrantError, id="6-not-an-object"),
-    pytest.param(403, _body({"error": 1}), OidcInvalidGrantError, id="6-error-number"),
-    pytest.param(400, _body({"error": None}), OidcInvalidGrantError, id="6-error-null"),
-    pytest.param(400, b"", OidcInvalidGrantError, id="6-empty"),
+    # 6: status >= 400 and no string error: the grant may still be good.
+    pytest.param(400, b"<html>", OidcTokenError, id="6-not-json"),
+    pytest.param(401, _body({}), OidcTokenError, id="6-no-error"),
+    pytest.param(400, _body(["error"]), OidcTokenError, id="6-not-an-object"),
+    pytest.param(403, _body({"error": 1}), OidcTokenError, id="6-error-number"),
+    pytest.param(400, _body({"error": None}), OidcTokenError, id="6-error-null"),
+    pytest.param(404, b"", OidcTokenError, id="6-empty"),
     # 7: status >= 400 with another string error.
     pytest.param(
         400, _body({"error": "invalid_client"}), OidcTokenError, id="7-client"
@@ -70,7 +70,10 @@ ROWS = [
     pytest.param(
         400, _body({"error": "Invalid_Grant"}), OidcTokenError, id="7-case-matters"
     ),
-    # 8: not JSON.
+    # 8: a success that is not a 200.
+    pytest.param(201, _body(OK), OidcTokenError, id="8-201"),
+    pytest.param(204, b"", OidcTokenError, id="8-204"),
+    # 9: not JSON.
     pytest.param(200, b"<html>", OidcTokenError, id="8-not-json"),
     pytest.param(200, b"null", OidcTokenError, id="8-null"),
     pytest.param(200, b'{"access_token": NaN}', OidcTokenError, id="8-nan"),
@@ -126,17 +129,68 @@ def test_token_response_rows(status: int, body: bytes, error: type[OidcError]) -
         (OK | {"access_token": ""}, TokenResponse(access_token="")),
         (
             OK | {"id_token": "id", "refresh_token": "rt", "scope": "openid", "x": [1]},
-            TokenResponse(access_token="at", id_token="id", refresh_token="rt"),
+            TokenResponse(
+                access_token="at", id_token="id", refresh_token="rt", scope=("openid",)
+            ),
+        ),
+        (
+            OK | {"expires_in": 3600, "scope": " openid  email "},
+            TokenResponse(
+                access_token="at", expires_in=3600, scope=("openid", "email")
+            ),
+        ),
+        (
+            OK | {"expires_in": "3599"},
+            TokenResponse(access_token="at", expires_in=3599),
+        ),
+        (
+            OK | {"expires_in": 0, "scope": ""},
+            TokenResponse(access_token="at", expires_in=0, scope=()),
+        ),
+        *(
+            (
+                OK | {"expires_in": value, "scope": scope},
+                TokenResponse(access_token="at"),
+            )
+            for value, scope in (
+                (-1, None),
+                (True, 1),
+                (1.5, ["openid"]),
+                ("1e3", {}),
+                ("-1", None),
+                ("\u0661", None),
+                (None, None),
+            )
         ),
         (
             OK | {"id_token": None, "refresh_token": None},
             TokenResponse(access_token="at"),
         ),
     ],
-    ids=["bearer", "lower", "upper", "empty-access-token", "all", "nulls"],
+    ids=[
+        "bearer",
+        "lower",
+        "upper",
+        "empty-access-token",
+        "all",
+        "expiry-and-scope",
+        "expiry-string",
+        "zero-and-empty",
+        "negative",
+        "bool",
+        "fraction",
+        "exponent",
+        "negative-string",
+        "arabic-digit",
+        "nulls-advisory",
+        "nulls",
+    ],
 )
 def test_token_response_row_10(body: dict[str, Any], expected: TokenResponse) -> None:
-    """Test a valid response returns the tokens and drops everything else."""
+    """Test a valid response returns the tokens, the lifetime and the scopes.
+
+    An unreadable expires_in or scope is None: they are advisory.
+    """
     assert classify_token_response(200, _body(body), max_bytes=CAP) == expected
 
 

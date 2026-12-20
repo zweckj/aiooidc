@@ -10,7 +10,7 @@ import asyncio
 from collections.abc import Callable, Mapping
 from http import HTTPMethod
 import re
-from typing import Any
+from typing import Any, NamedTuple
 
 from aiohttp import ClientError, ClientSession, StreamReader
 
@@ -28,6 +28,16 @@ from aiooidc._core.tokens import TokenResponse, classify_token_response
 # RFC 6749 appendix A.12: an access token is one or more of %x20-7E, and
 # RFC 6750 section 2.1 leaves the space out of a bearer credential.
 _BEARER_TOKEN = re.compile(r"[\x21-\x7e]+")
+
+
+class _Response(NamedTuple):
+    """The parts of a response that are classified."""
+
+    status: int
+    # The media type, lower case and without parameters.
+    content_type: str
+    # b"" when the body was not read.
+    body: bytes
 
 
 def _never(_status: int) -> bool:
@@ -68,8 +78,8 @@ async def _send(
     reads_body: Callable[[int], bool],
     headers: Mapping[str, str] | None = None,
     data: dict[str, str] | None = None,
-) -> tuple[int, bytes]:
-    """Send a request and return its status and capped body.
+) -> _Response:
+    """Send a request and return its status, media type and capped body.
 
     The body is b"" when ``reads_body`` says the status is decided without it.
     A timeout or connection error becomes OidcTransientError naming ``what``.
@@ -92,11 +102,23 @@ async def _send(
                 )
             async with request as response:
                 status = response.status
+                # Read from the header, not response.content_type, which a
+                # stand-in response may not offer.
+                content_type = (
+                    response.headers.get("Content-Type", "")
+                    .partition(";")[0]
+                    .strip()
+                    .lower()
+                )
                 if not reads_body(status):
-                    return status, b""
+                    return _Response(status, content_type, b"")
                 # Taken once: a mock may build a new stream on every access.
                 content = response.content
-                return status, await _read_capped(content, policy.max_response_bytes)
+                return _Response(
+                    status,
+                    content_type,
+                    await _read_capped(content, policy.max_response_bytes),
+                )
     except TimeoutError as err:
         raise OidcTransientError(
             f"Could not reach the {what} endpoint"
@@ -112,19 +134,28 @@ async def _send(
 
 
 async def get_json(
-    session: ClientSession, url: str, *, what: str, policy: Policy
+    session: ClientSession,
+    url: str,
+    *,
+    what: str,
+    policy: Policy,
+    accept: str = "application/json",
 ) -> Any:
     """Fetch and decode a discovery document or key set."""
-    status, body = await _send(
+    response = await _send(
         session,
         HTTPMethod.GET,
         url,
         policy=policy,
         what=what,
         reads_body=json_document_reads_body,
+        headers={"Accept": accept},
     )
     return classify_json_document(
-        status, body, what=what, max_bytes=policy.max_response_bytes
+        response.status,
+        response.body,
+        what=what,
+        max_bytes=policy.max_response_bytes,
     )
 
 
@@ -138,7 +169,7 @@ async def post_token_request(
     require_id_token: bool = False,
 ) -> TokenResponse:
     """Post to a token endpoint and parse the token response."""
-    status, body = await _send(
+    response = await _send(
         session,
         HTTPMethod.POST,
         url,
@@ -150,8 +181,8 @@ async def post_token_request(
         data=data,
     )
     return classify_token_response(
-        status,
-        body,
+        response.status,
+        response.body,
         max_bytes=policy.max_response_bytes,
         require_id_token=require_id_token,
     )
@@ -168,7 +199,8 @@ async def bearer_get(
 ) -> Any:
     """Fetch a JSON document with a bearer token.
 
-    The caller's own Authorization header, in any letter case, is replaced.
+    The caller's own Authorization header, in any letter case, is replaced;
+    without an Accept header of the caller's, JSON is asked for.
     """
     # The token comes from the provider; a control character in it would
     # inject a header, and aiohttp would raise a bare ValueError. fullmatch,
@@ -183,8 +215,10 @@ async def bearer_get(
         for name, value in (headers or {}).items()
         if name.lower() != "authorization"
     }
+    if not any(name.lower() == "accept" for name in request_headers):
+        request_headers["Accept"] = "application/json"
     request_headers["Authorization"] = f"Bearer {access_token}"
-    status, body = await _send(
+    response = await _send(
         session,
         HTTPMethod.GET,
         url,
@@ -194,7 +228,11 @@ async def bearer_get(
         headers=request_headers,
     )
     return classify_bearer_response(
-        status, body, endpoint=endpoint, max_bytes=policy.max_response_bytes
+        response.status,
+        response.body,
+        content_type=response.content_type,
+        endpoint=endpoint,
+        max_bytes=policy.max_response_bytes,
     )
 
 
@@ -207,7 +245,7 @@ async def post_revocation(
     policy: Policy,
 ) -> bool:
     """Ask a revocation endpoint to revoke a token; the body is not read."""
-    status, _ = await _send(
+    response = await _send(
         session,
         HTTPMethod.POST,
         url,
@@ -217,4 +255,4 @@ async def post_revocation(
         headers=headers,
         data=data,
     )
-    return classify_revocation_status(status)
+    return classify_revocation_status(response.status)

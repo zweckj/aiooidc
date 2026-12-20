@@ -15,6 +15,7 @@ from jwt.algorithms import get_default_algorithms
 
 KEY_ID = "test-key"
 SUBJECT = "user-1234"
+NONCE = "nonce-1234"
 CLIENT_ID = "example-app"
 
 # Every signing algorithm the library may accept. Written out here, not imported
@@ -123,6 +124,7 @@ def id_token_claims(issuer: str, **overrides: Any) -> dict[str, Any]:
         "aud": CLIENT_ID,
         "exp": now + 3600,
         "iat": now,
+        "nonce": NONCE,
     } | overrides
 
 
@@ -187,7 +189,12 @@ def sign_raw(
 
 def at_hash(access_token: str, algorithm: str = "RS256") -> str:
     """Return the at_hash an ID token should carry for an access token."""
-    digest_name = {"256": "sha256", "384": "sha384", "512": "sha512"}[algorithm[-3:]]
+    # Ed25519 hashes with SHA-512, as the OpenID Connect working group settled.
+    digest_name = (
+        "sha512"
+        if algorithm == "EdDSA"
+        else {"256": "sha256", "384": "sha384", "512": "sha512"}[algorithm[-3:]]
+    )
     digest = hashlib.new(digest_name, access_token.encode()).digest()
     return _b64(digest[: len(digest) // 2])
 

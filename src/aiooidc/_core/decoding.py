@@ -66,13 +66,10 @@ def require_strict_json(value: Any) -> None:
 
 def string_list(value: Any) -> tuple[str, ...] | None:
     """Return a list whose items are all strings as a tuple, else None."""
-    match value:
-        case list():
-            # No pattern matches every item of an array of any length.
-            strings = tuple(item for item in value if isinstance(item, str))
-            return strings if len(strings) == len(value) else None
-        case _:
-            return None
+    if not isinstance(value, list):
+        return None
+    strings = tuple(item for item in value if isinstance(item, str))
+    return strings if len(strings) == len(value) else None
 
 
 def decode_json(body: bytes) -> Any:

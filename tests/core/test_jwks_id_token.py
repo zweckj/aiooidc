@@ -1,11 +1,10 @@
 """Key sets and ID token checks without I/O."""
 
 import base64
-from datetime import datetime, tzinfo
 import json
 import logging
 import time
-from typing import Any, Self, override
+from typing import Any
 
 import jwt
 import pytest
@@ -18,6 +17,7 @@ from aiooidc.rp import IdTokenErrorReason, OidcIdTokenError
 from tests.tokens import (
     CLIENT_ID,
     KEY_ID,
+    NONCE,
     SUBJECT,
     id_token_claims,
     jwk,
@@ -195,9 +195,10 @@ def _verify(token: str, key: SigningKey, **kwargs: Any) -> dict[str, Any]:
         "issuer_aliases": frozenset(),
         "trusted_audiences": frozenset(),
         "leeway": 30,
-        "nonce": None,
+        "nonce": NONCE,
+        "original_claims": None,
         "access_token": None,
-        "expected_subject": None,
+        "max_age": None,
     } | kwargs
     return verify_id_token(token, key=key, **arguments)
 
@@ -336,25 +337,19 @@ _FROZEN = 2_000_000_000
 _LEEWAY = 30
 
 
-class _FrozenDatetime(datetime):
-    """A datetime whose now() is the frozen instant."""
+class _FrozenTime:
+    """A time module whose time() is the frozen instant."""
 
-    @classmethod
-    @override
-    def now(cls, tz: tzinfo | None = None) -> Self:
+    @staticmethod
+    def time() -> float:
         """Return the frozen instant."""
-        return cls.fromtimestamp(_FROZEN, tz)
+        return _FROZEN
 
 
 @pytest.fixture
 def frozen_clock(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Freeze the clock the time claims are checked against.
-
-    PyJWT's clock is frozen as well, so the outcome does not depend on which
-    of the two compares the time claims.
-    """
-    monkeypatch.setattr(jwt.api_jwt, "datetime", _FrozenDatetime)
-    monkeypatch.setattr(id_token, "datetime", _FrozenDatetime)
+    """Freeze the clock the time claims are checked against."""
+    monkeypatch.setattr(id_token, "time", _FrozenTime)
 
 
 def _frozen_token(**members: str | None) -> str:
@@ -368,6 +363,7 @@ def _frozen_token(**members: str | None) -> str:
         "aud": CLIENT_ID,
         "exp": _FROZEN + 3600,
         "iat": _FROZEN,
+        "nonce": NONCE,
     }
     raw = {name: json.dumps(value) for name, value in claims.items()} | members
     body = ", ".join(
@@ -390,8 +386,9 @@ def _frozen_token(**members: str | None) -> str:
         ("exp", _FROZEN, 0, IdTokenErrorReason.EXPIRED),
         ("exp", _FROZEN, 0.5, None),
         ("exp", _FROZEN - 1, 0.5, IdTokenErrorReason.EXPIRED),
-        # A fraction is cut off before the comparison, not rounded.
-        ("exp", _FROZEN - _LEEWAY + 0.9, _LEEWAY, IdTokenErrorReason.EXPIRED),
+        # A fraction is compared as it is.
+        ("exp", _FROZEN - _LEEWAY + 0.9, _LEEWAY, None),
+        ("exp", _FROZEN - _LEEWAY + 0.0, _LEEWAY, IdTokenErrorReason.EXPIRED),
         # nbf and iat are refused only after now + leeway: value > now + leeway.
         ("nbf", _FROZEN + _LEEWAY - 1, _LEEWAY, None),
         ("nbf", _FROZEN + _LEEWAY, _LEEWAY, None),
@@ -399,14 +396,15 @@ def _frozen_token(**members: str | None) -> str:
         ("nbf", _FROZEN, 0, None),
         ("nbf", _FROZEN + 1, 0, IdTokenErrorReason.NOT_YET_VALID),
         ("nbf", _FROZEN + 1, 0.5, IdTokenErrorReason.NOT_YET_VALID),
-        ("nbf", _FROZEN + _LEEWAY + 0.9, _LEEWAY, None),
+        ("nbf", _FROZEN + _LEEWAY + 0.9, _LEEWAY, IdTokenErrorReason.NOT_YET_VALID),
         ("iat", _FROZEN + _LEEWAY - 1, _LEEWAY, None),
         ("iat", _FROZEN + _LEEWAY, _LEEWAY, None),
         ("iat", _FROZEN + _LEEWAY + 1, _LEEWAY, IdTokenErrorReason.NOT_YET_VALID),
         ("iat", _FROZEN, 0, None),
         ("iat", _FROZEN + 1, 0, IdTokenErrorReason.NOT_YET_VALID),
         ("iat", _FROZEN + 1, 0.5, IdTokenErrorReason.NOT_YET_VALID),
-        ("iat", _FROZEN + _LEEWAY + 0.9, _LEEWAY, None),
+        ("iat", _FROZEN + _LEEWAY + 0.9, _LEEWAY, IdTokenErrorReason.NOT_YET_VALID),
+        ("auth_time", _FROZEN + 3600, _LEEWAY, None),
     ],
 )
 def test_time_claim_boundaries(
@@ -431,53 +429,52 @@ _FUTURE = json.dumps(_FROZEN + 3600)
 @pytest.mark.parametrize(
     ("members", "reason"),
     [
-        # The types of the time claims come first, then the required claims.
-        ({"exp": '"soon"', "sub": None}, IdTokenErrorReason.INVALID),
-        ({"nbf": "true", "aud": None}, IdTokenErrorReason.INVALID),
-        ({"iat": "[1]", "iss": None}, IdTokenErrorReason.INVALID),
-        ({"exp": "Infinity", "sub": None}, IdTokenErrorReason.MISSING_CLAIM),
-        ({"nbf": "null", "sub": None}, IdTokenErrorReason.MISSING_CLAIM),
+        # Strict JSON comes first: NaN and the infinities are no JSON.
+        ({"exp": "Infinity", "sub": None}, IdTokenErrorReason.INVALID),
+        ({"iat": "NaN", "iss": None}, IdTokenErrorReason.INVALID),
+        ({"nbf": "-Infinity"}, IdTokenErrorReason.INVALID),
+        # Then the required claims: absent or null is missing.
+        ({"exp": '"soon"', "sub": None}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"nbf": "true", "aud": None}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"iat": "[1]", "iss": None}, IdTokenErrorReason.MISSING_CLAIM),
         ({"exp": None, "iat": None}, IdTokenErrorReason.MISSING_CLAIM),
         ({"exp": "null"}, IdTokenErrorReason.MISSING_CLAIM),
         ({"sub": "null"}, IdTokenErrorReason.MISSING_CLAIM),
-        # Then iat, nbf and exp, in that order.
-        ({"iat": _FUTURE, "exp": "NaN"}, IdTokenErrorReason.NOT_YET_VALID),
-        ({"iat": "NaN", "exp": _PAST}, IdTokenErrorReason.INVALID),
-        ({"iat": "Infinity"}, IdTokenErrorReason.INVALID),
-        ({"iat": "-Infinity"}, IdTokenErrorReason.INVALID),
-        ({"nbf": _FUTURE, "exp": _PAST}, IdTokenErrorReason.NOT_YET_VALID),
-        ({"nbf": "null", "iat": _FUTURE}, IdTokenErrorReason.NOT_YET_VALID),
-        ({"nbf": "null", "exp": _PAST}, IdTokenErrorReason.INVALID),
-        ({"nbf": "NaN"}, IdTokenErrorReason.INVALID),
-        ({"exp": "NaN"}, IdTokenErrorReason.INVALID),
-        ({"exp": "-Infinity"}, IdTokenErrorReason.INVALID),
-        ({"iat": "1" + "0" * 400}, IdTokenErrorReason.NOT_YET_VALID),
-        ({"exp": "-" + "1" * 400}, IdTokenErrorReason.EXPIRED),
-        # Then the audience: present, a string or a list of strings, naming us.
-        ({"exp": _PAST, "aud": '"other"'}, IdTokenErrorReason.EXPIRED),
-        ({"iat": _FUTURE, "aud": "[]"}, IdTokenErrorReason.NOT_YET_VALID),
-        ({"aud": '""'}, IdTokenErrorReason.MISSING_CLAIM),
+        # Then iss and sub are strings, and sub is not empty.
+        ({"sub": "5", "exp": '"soon"'}, IdTokenErrorReason.INVALID),
+        ({"sub": "[]"}, IdTokenErrorReason.INVALID),
+        ({"sub": "false"}, IdTokenErrorReason.INVALID),
+        ({"iss": "[1]"}, IdTokenErrorReason.INVALID),
+        ({"sub": '""', "exp": '"soon"'}, IdTokenErrorReason.MISSING_CLAIM),
+        # Then the time claims are numbers.
+        ({"exp": '"soon"', "aud": "1"}, IdTokenErrorReason.INVALID),
+        ({"nbf": "null"}, IdTokenErrorReason.INVALID),
+        ({"nbf": "true"}, IdTokenErrorReason.INVALID),
+        ({"auth_time": '"1"'}, IdTokenErrorReason.INVALID),
+        # Then the audience is a string or a list of strings; empty is missing.
+        ({"aud": '""', "exp": _PAST}, IdTokenErrorReason.MISSING_CLAIM),
         ({"aud": "[]"}, IdTokenErrorReason.MISSING_CLAIM),
         ({"aud": "{}"}, IdTokenErrorReason.MISSING_CLAIM),
         ({"aud": "0"}, IdTokenErrorReason.MISSING_CLAIM),
         ({"aud": "false"}, IdTokenErrorReason.MISSING_CLAIM),
-        ({"aud": "1"}, IdTokenErrorReason.INVALID_AUDIENCE),
-        ({"aud": "true"}, IdTokenErrorReason.INVALID_AUDIENCE),
-        ({"aud": '{"a": 1}'}, IdTokenErrorReason.INVALID_AUDIENCE),
+        ({"aud": "1", "exp": _PAST}, IdTokenErrorReason.INVALID),
+        ({"aud": "true"}, IdTokenErrorReason.INVALID),
+        ({"aud": '{"a": 1}'}, IdTokenErrorReason.INVALID),
+        ({"aud": f'["{CLIENT_ID}", 1]'}, IdTokenErrorReason.INVALID),
+        ({"aud": f'["{CLIENT_ID}", null]'}, IdTokenErrorReason.INVALID),
+        # Then iat, nbf and exp, in that order.
+        ({"iat": _FUTURE, "exp": _PAST}, IdTokenErrorReason.NOT_YET_VALID),
+        ({"nbf": _FUTURE, "exp": _PAST}, IdTokenErrorReason.NOT_YET_VALID),
+        ({"iat": "1" + "0" * 400}, IdTokenErrorReason.NOT_YET_VALID),
+        ({"exp": "-" + "1" * 400}, IdTokenErrorReason.EXPIRED),
+        # Then the issuer, then the audience names us.
+        ({"exp": _PAST, "aud": '"other"'}, IdTokenErrorReason.EXPIRED),
+        ({"iss": '"other"', "aud": '"other"'}, IdTokenErrorReason.ISSUER_MISMATCH),
         ({"aud": '["other"]'}, IdTokenErrorReason.INVALID_AUDIENCE),
-        ({"aud": f'["{CLIENT_ID}", 1]'}, IdTokenErrorReason.INVALID_AUDIENCE),
-        ({"aud": f'["{CLIENT_ID}", null]'}, IdTokenErrorReason.INVALID_AUDIENCE),
-        ({"aud": '"other"', "sub": "5"}, IdTokenErrorReason.INVALID_AUDIENCE),
-        ({"aud": '"other"', "sub": '""'}, IdTokenErrorReason.INVALID_AUDIENCE),
-        # Then sub and jti must be strings when present.
-        ({"sub": "5"}, IdTokenErrorReason.INVALID),
-        ({"sub": "[]"}, IdTokenErrorReason.INVALID),
-        ({"sub": "false"}, IdTokenErrorReason.INVALID),
-        ({"jti": "1"}, IdTokenErrorReason.INVALID),
-        ({"jti": "null"}, IdTokenErrorReason.INVALID),
-        ({"sub": '""', "jti": "1"}, IdTokenErrorReason.INVALID),
-        ({"iss": "[1]", "jti": "1"}, IdTokenErrorReason.INVALID),
-        ({"jti": '"an-id"', "sub": '""'}, IdTokenErrorReason.MISSING_CLAIM),
+        ({"aud": '"other"', "nonce": '"other"'}, IdTokenErrorReason.INVALID_AUDIENCE),
+        # Then the nonce.
+        ({"nonce": '"other"'}, IdTokenErrorReason.NONCE_MISMATCH),
+        ({"nonce": None}, IdTokenErrorReason.NONCE_MISMATCH),
     ],
 )
 def test_claim_rules_apply_in_order(
@@ -494,12 +491,12 @@ def test_claim_rules_apply_in_order(
 @pytest.mark.parametrize(
     "members",
     [
-        {"jti": '"an-id"'},
+        {"jti": "1"},
         {"aud": f'["{CLIENT_ID}"]'},
         {"exp": "1" + "0" * 400},
         {"nbf": json.dumps(_FROZEN - 10.5)},
     ],
-    ids=["jti", "aud-list", "huge-exp", "nbf-fraction"],
+    ids=["jti-not-checked", "aud-list", "huge-exp", "nbf-fraction"],
 )
 def test_claims_that_pass(members: dict[str, str | None]) -> None:
     """Test claims PyJWT accepts are accepted."""

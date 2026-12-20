@@ -20,12 +20,14 @@ Connect, standalone discovery (`discover`) and a bearer request helper
 
 ```python
 import secrets
+from typing import Any
 
 from aiohttp import ClientSession
 
 from aiooidc.rp import (
     ClientAuthMethod,
     IdTokenErrorReason,
+    OidcAuthorizationResponseError,
     OidcError,
     OidcIdTokenError,
     Policy,
@@ -38,7 +40,7 @@ from aiooidc.rp import (
 REDIRECT_URI = "https://app.example.com/auth/callback"
 
 
-async def sign_in() -> None:
+async def sign_in(callback_query: dict[str, str]) -> None:
     # Without a session, the relying party opens its own and closes it on
     # leaving the block.
     async with RelyingParty(
@@ -61,36 +63,53 @@ async def sign_in() -> None:
         nonce = secrets.token_urlsafe()
         verifier = generate_code_verifier()
         url = await rp.authorization_url(
-            redirect_uri=REDIRECT_URI, state=state, nonce=nonce, code_verifier=verifier
+            redirect_uri=REDIRECT_URI,
+            state=state,
+            nonce=nonce,
+            code_verifier=verifier,
+            extra_params={"prompt": "select_account"},  # optional
         )
 
-        # 2. On the callback, once the application has checked state:
-        query = {"code": "...", "iss": "https://idp.example.com"}  # from the request
+        # 2. On the callback, pass its query parameters (request.query in
+        #    aiohttp) with the values stored for this browser. The state, the
+        #    issuer (RFC 9207), an error response, the code exchange and the ID
+        #    token are all checked here.
         try:
-            await rp.verify_authorization_response_issuer(query.get("iss"))
-            tokens = await rp.exchange_code(
-                code=query["code"], redirect_uri=REDIRECT_URI, code_verifier=verifier
-            )
-            # exchange_code refuses a response without an ID token.
-            assert tokens.id_token is not None
-            claims = await rp.verify_id_token(
-                tokens.id_token,
+            result = await rp.complete_sign_in(
+                callback_query,
+                state=state,
                 nonce=nonce,
-                access_token=tokens.access_token,
-                expected_subject=None,  # the subject of the session after a refresh
+                code_verifier=verifier,
+                redirect_uri=REDIRECT_URI,
             )
+        except OidcAuthorizationResponseError as err:
+            if err.error == "access_denied":
+                ...  # the user declined
+            return
         except OidcIdTokenError as err:
             if err.reason is IdTokenErrorReason.EXPIRED:
                 ...  # for example, check the server's clock
             raise
         except OidcError:
             return  # the sign-in failed: refuse it
+        claims = result.claims  # keep these for the session
 
-        # 3. On sign-out.
-        if tokens.refresh_token is not None:
+        # 3. Later, refresh. A returned ID token is held to the one of the sign-in.
+        if result.tokens.refresh_token is not None:
+            await refresh(rp, result.tokens.refresh_token, claims)
+
+            # 4. On sign-out.
             await rp.revoke(
-                tokens.refresh_token, token_type_hint=TokenTypeHint.REFRESH_TOKEN
+                result.tokens.refresh_token, token_type_hint=TokenTypeHint.REFRESH_TOKEN
             )
+
+
+async def refresh(rp: RelyingParty, refresh_token: str, claims: dict[str, Any]) -> None:
+    tokens = await rp.refresh(refresh_token)
+    if tokens.id_token is not None:
+        await rp.verify_id_token(
+            tokens.id_token, original_claims=claims, access_token=tokens.access_token
+        )
 
 
 async def with_the_applications_session(session: ClientSession) -> RelyingParty:
@@ -101,13 +120,26 @@ async def with_the_applications_session(session: ClientSession) -> RelyingParty:
     )
 ```
 
-`verify_id_token` takes `nonce`, `access_token` and `expected_subject` without defaults,
-so every caller decides about each check. After `refresh`, pass `nonce=None` and the
-subject of the session as `expected_subject`.
+`complete_sign_in` is `authorization_url`'s other half. Its parts stay public:
+`verify_authorization_response_issuer`, `exchange_code` and `verify_id_token`.
+`verify_id_token` takes exactly one of `nonce` (a sign-in) and `original_claims` (a
+refresh); with `original_claims` the refreshed token must keep the subject, issuer,
+audience, `azp` and `auth_time` of the sign-in, and a `nonce` it carries must be the
+original one (OpenID Connect Core 12.2). Pass the access token that came with the ID token
+to check its `at_hash`, or `None`.
+
+To ask for a recent authentication, pass the same `max_age` to `authorization_url` and to
+`complete_sign_in` (or `verify_id_token`): the ID token must then carry an `auth_time`
+no older than that.
+
+`TokenResponse` carries `expires_in` and the granted `scope` when the provider sends
+them; neither is used to decide anything.
 
 Which error says what is part of the API: `OidcTransientError` means try again later,
-`OidcInvalidGrantError` means the grant is gone for good, `OidcConfigurationError` (also a
-`ValueError`) means a bad argument, and `OidcIdTokenError.reason` is an
+`OidcInvalidGrantError` (the `invalid_grant` error) means the grant is gone for good, any
+other refusal of the token endpoint is an `OidcTokenError`, `OidcConfigurationError` (also a
+`ValueError`) means a bad argument, `OidcAuthorizationResponseError` means the callback
+was refused before its code was used, and `OidcIdTokenError.reason` is an
 `IdTokenErrorReason`. The fixed sets of values (`ClientAuthMethod`, `IdTokenErrorReason`,
 `SigningAlgorithm`, `TokenTypeHint`) are `StrEnum`s, so a member also equals its plain
 string.
@@ -117,22 +149,18 @@ string.
 The library checks what the provider sends. These parts of a safe sign-in are the
 application's:
 
-- Compare the `state` of the callback with the value bound to the browser's session before
-  calling anything; refuse the callback when they differ.
 - Generate `state`, `nonce` and the code verifier with `secrets` (or
   `generate_code_verifier`), store them per browser session, and use each only once.
+  Without `complete_sign_in`, compare the callback's `state` with the stored one first.
 - Use a distinct redirect URI per provider. Only providers that support RFC 9207 send
   `iss` with the code, so a shared redirect URI cannot tell the others apart.
-- Verify the ID token before using the access token.
 - After a refresh, store a returned `refresh_token` in place of the old one, and verify a
-  returned ID token with `nonce=None` and the session's subject as `expected_subject`.
+  returned ID token with the claims of the sign-in as `original_claims`.
 - Only pass ID tokens to `verify_id_token` that came from the token endpoint, never one
   from the browser.
 - Never disable TLS certificate checks on the session you pass in.
 - `discover()` does not check the issuer: compare `metadata.issuer` with the issuer you
   expect before trusting the document.
-- Add provider-specific authorization parameters (such as `prompt`, `login_hint` or
-  `access_type`) to the URL that `authorization_url` returns.
 
 ## The rules
 
@@ -173,9 +201,11 @@ Each rule links to a test that proves it.
    the provider announces the parameter. `test_authorization_issuer_refused` in
    [tests/rp/test_authorization.py](tests/rp/test_authorization.py).
 9. A token response must carry a `Bearer` access token; a 200 that carries an error is a
-   failure. [tests/core/test_tokens.py](tests/core/test_tokens.py).
-10. Only `invalid_grant`, or a 4xx without an OAuth error code, is a rejected grant
-    (`OidcInvalidGrantError`); another error such as `invalid_client` is an
+   failure. Success is a 200 at every endpoint, as the standards say; another 2xx is
+   refused. [tests/core/test_tokens.py](tests/core/test_tokens.py),
+   [tests/core/test_responses.py](tests/core/test_responses.py).
+10. Only `invalid_grant` is a rejected grant (`OidcInvalidGrantError`); another error such
+    as `invalid_client`, or a 4xx without an OAuth error code (a proxy's 403), is an
     `OidcTokenError`. `test_token_request_reports_a_rejected_grant` in
     [tests/rp/test_token_endpoint.py](tests/rp/test_token_endpoint.py).
 11. A timeout, a connection error, a 429 and a 5xx are `OidcTransientError` at every
@@ -191,7 +221,8 @@ Each rule links to a test that proves it.
     [tests/core/test_policy.py](tests/core/test_policy.py).
 13. A key is only used when it is published for verifying signatures and is bound to the
     header's algorithm by the library itself, whatever the PyJWT version: its key type
-    fits, an EC key is on the algorithm's curve, and a key that declares an algorithm
+    fits, an EC key is on the algorithm's curve, an EdDSA key is on Ed25519, and a key
+    that declares an algorithm
     declares that one. A token with a `crit` header is refused.
     `test_verify_id_token_rejects_a_key_not_published_for_signing`,
     `test_every_algorithm_refuses_a_key_of_another_type`,
@@ -207,15 +238,18 @@ Each rule links to a test that proves it.
     `test_key_with_d_is_ignored_before_pyjwk_runs` in
     [tests/core/test_jwks_id_token.py](tests/core/test_jwks_id_token.py).
 15. `aud`, `azp`, `nonce`, `exp` and `iat` are verified with a small clock-skew leeway;
-    `at_hash` is verified when present (EdDSA defines no hash for it, so it is logged).
-    `test_claim_failures` and `test_at_hash_for_each_digest_size` in
+    `at_hash` is verified when present, with SHA-512 for EdDSA on Ed25519. With
+    `max_age`, `auth_time` is required and checked. `test_claim_failures`,
+    `test_at_hash_for_each_digest_size`, `test_eddsa_at_hash_is_sha512` and
+    `test_max_age_checks_auth_time` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
 16. An audience besides this client is refused unless it is in `trusted_audiences`.
     `test_untrusted_extra_audience_is_refused` and `test_trusted_audiences_accepted` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
 17. ID token claims are held to the same strict JSON rules as every response (no lone
-    surrogate, no `NaN` or infinity), `exp`, `iat` and `nbf` must be JSON numbers (not a
-    string or a boolean), and `sub` must be a non-empty string.
+    surrogate, no `NaN` or infinity), `exp`, `iat`, `nbf` and `auth_time` must be JSON
+    numbers (not a string or a boolean), and `iss` and `sub` must be strings, `sub` not
+    empty.
     `test_claims_must_be_strict_json`, `test_time_claims_must_be_numbers` and
     `test_empty_subject_is_refused` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
@@ -224,18 +258,30 @@ Each rule links to a test that proves it.
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
 19. A code exchange must return an ID token. `test_exchange_code_requires_an_id_token` in
     [tests/rp/test_token_endpoint.py](tests/rp/test_token_endpoint.py).
-20. A refreshed ID token must name the subject of the session, and userinfo must describe
-    the subject of the ID token. `test_verify_id_token_refuses_another_subject` in
+20. A refreshed ID token must keep the subject, issuer, audience, `azp`, `auth_time` and
+    `nonce` of the sign-in, and userinfo must describe the subject of the ID token.
+    `test_verify_id_token_refuses_another_subject` and `test_refreshed_token_refused` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py),
     `test_userinfo_for_another_subject` in
     [tests/rp/test_userinfo_revocation.py](tests/rp/test_userinfo_revocation.py).
 21. An unknown key id triggers one key set refetch per cooldown window, so a forged `kid`
-    cannot hammer the provider. `test_unknown_key_ids_refetch_once_per_window` in
+    cannot hammer the provider; the window starts once a refetch succeeded.
+    `test_unknown_key_ids_refetch_once_per_window` and
+    `test_failed_refetch_for_an_unknown_key_starts_no_cooldown` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
-22. Client authentication prefers `client_secret_basic`, falls back to
+22. The discovery document and the key set are cached on the monotonic clock. While the
+    provider fails with a transient error, an expired one is used for up to
+    `Policy.max_stale` (a day by default, 0 to turn it off), with a warning.
+    `test_stale_key_set_is_used_while_the_provider_fails` and
+    `test_stale_is_only_for_transient_errors` in
+    [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
+23. `complete_sign_in` compares the callback's state in constant time, then checks the
+    issuer, before an error response or the code is looked at.
+    [tests/rp/test_sign_in.py](tests/rp/test_sign_in.py).
+24. Client authentication prefers `client_secret_basic`, falls back to
     `client_secret_post` only when advertised, and fails before the secret is sent when
-    neither is. Revocation chooses from the provider's revocation methods, or from its
-    token endpoint methods when it lists none. A configured `token_endpoint_auth_method`
+    neither is. Revocation chooses from the provider's revocation methods, which default
+    to `client_secret_basic` (RFC 8414). A configured `token_endpoint_auth_method`
     is used at both endpoints as it is.
     `test_token_request_rejects_unsupported_client_auth` and
     `test_configured_auth_method_is_used_as_is` in
@@ -243,21 +289,21 @@ Each rule links to a test that proves it.
     `test_revocation_authenticates_by_its_own_list` and
     `test_configured_post_is_used_for_revocation` in
     [tests/rp/test_userinfo_revocation.py](tests/rp/test_userinfo_revocation.py).
-23. A bearer request refuses, before sending, an empty access token or one with a
+25. A bearer request refuses, before sending, an empty access token or one with a
     character outside `%x21-7E`. `test_bearer_get_refuses_a_token_outside_vschar` in
     [tests/rp/test_userinfo_revocation.py](tests/rp/test_userinfo_revocation.py).
-24. Provider text in an error message is quoted, so it cannot forge a log line.
+26. Provider text in an error message is quoted, so it cannot forge a log line.
     `test_provider_error_code_is_quoted` in
     [tests/core/test_tokens.py](tests/core/test_tokens.py).
-25. Tokens and the client secret appear in no `repr`. `test_repr_hides_the_tokens` in
+27. Tokens and the client secret appear in no `repr`. `test_repr_hides_the_tokens` in
     [tests/core/test_tokens.py](tests/core/test_tokens.py),
     `test_attributes_keep_what_was_given` in
     [tests/rp/test_authorization.py](tests/rp/test_authorization.py).
-26. A session the application passes in is never closed; one the library opens is closed
-    by `close()`, on leaving `async with`, or at the end of the call.
+28. A session the application passes in is never closed; one the library opens keeps no
+    cookies and is closed by `close()`, on leaving `async with`, or at the end of the call.
     `test_a_given_session_is_never_closed` and `test_async_with_closes_the_owned_session`
     in [tests/rp/test_session.py](tests/rp/test_session.py).
-27. The library uses only a small, fixed part of aiohttp's session and response API, so
+29. The library uses only a small, fixed part of aiohttp's session and response API, so
     applications can test their sign-in with a mock session.
     [tests/test_mock_contract.py](tests/test_mock_contract.py).
 

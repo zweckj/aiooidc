@@ -24,7 +24,7 @@ from aiooidc._core.policy import DEFAULT_POLICY, Policy, SigningAlgorithm
 from aiooidc._core.tokens import TokenResponse, TokenTypeHint
 from aiooidc.rp._discovery import bearer_get_json, discover
 from aiooidc.rp._oauth2 import OAuth2Client
-from aiooidc.rp._relying_party import RelyingParty
+from aiooidc.rp._relying_party import RelyingParty, SignIn
 
 __all__ = [
     "DEFAULT_POLICY",
@@ -45,6 +45,7 @@ __all__ = [
     "Policy",
     "ProviderMetadata",
     "RelyingParty",
+    "SignIn",
     "SigningAlgorithm",
     "TokenResponse",
     "TokenTypeHint",

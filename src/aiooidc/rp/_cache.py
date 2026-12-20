@@ -1,0 +1,77 @@
+"""A document fetched from the provider and kept for a while."""
+
+import asyncio
+from collections.abc import Awaitable, Callable
+import logging
+import time
+
+from aiooidc._core.errors import OidcTransientError
+
+_LOGGER = logging.getLogger(__name__)
+
+
+class Cached[T]:
+    """Keep what a fetch returned for a TTL, measured on the monotonic clock.
+
+    A failure is not kept: the next call fetches again. Only when the provider
+    fails with a transient error is an expired value still used, for up to
+    ``max_stale`` past its TTL, and the next fetch waits ``retry_interval``.
+    """
+
+    def __init__(self, what: str, fetch: Callable[[], Awaitable[T]]) -> None:
+        """Initialize an empty cache; ``what`` names the document in logs."""
+        self._what = what
+        self._fetch = fetch
+        # The value and the monotonic time it was fetched at.
+        self._entry: tuple[T, float] | None = None
+        # After a transient failure, no fetch is tried before this time.
+        self._retry_at: float | None = None
+        self._lock = asyncio.Lock()
+
+    async def get(
+        self,
+        *,
+        ttl: float,
+        max_stale: float,
+        retry_interval: float,
+        fetched_after: float | None = None,
+    ) -> tuple[T, float]:
+        """Return the value and when it was fetched, fetching when it is too old.
+
+        With ``fetched_after``, a value fetched before that time is fetched
+        again, and a failure to do so is raised: the caller needs a newer one.
+        Several callers asking at once share one fetch.
+        """
+        async with self._lock:
+            now = time.monotonic()
+            if self._entry is not None:
+                fetched_at = self._entry[1]
+                age = now - fetched_at
+                if fetched_after is not None:
+                    if fetched_at > fetched_after:
+                        return self._entry
+                elif age < ttl or (
+                    self._retry_at is not None
+                    and now < self._retry_at
+                    and age < ttl + max_stale
+                ):
+                    return self._entry
+            try:
+                value = await self._fetch()
+            except OidcTransientError:
+                if (
+                    fetched_after is not None
+                    or self._entry is None
+                    or now - self._entry[1] >= ttl + max_stale
+                ):
+                    raise
+                _LOGGER.warning(
+                    "Could not refresh the %s, using the one fetched %d seconds ago",
+                    self._what,
+                    now - self._entry[1],
+                )
+                self._retry_at = now + retry_interval
+                return self._entry
+            self._entry = (value, time.monotonic())
+            self._retry_at = None
+            return self._entry

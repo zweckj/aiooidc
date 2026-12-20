@@ -1,5 +1,6 @@
 """ID token verification through the relying party."""
 
+import asyncio
 import json
 import logging
 import time
@@ -7,13 +8,14 @@ from typing import Any
 import warnings
 
 from aiohttp import ClientSession
-from cryptography.hazmat.primitives.asymmetric import ec, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, ed448, rsa
 import jwt
 import pytest
 
 from aiooidc._core.decoding import MAX_JSON_DEPTH
 from aiooidc.rp import (
     IdTokenErrorReason,
+    OidcConfigurationError,
     OidcDiscoveryError,
     OidcIdTokenError,
     OidcSubjectChangedError,
@@ -28,6 +30,7 @@ from tests.tokens import (
     ALGORITHMS,
     CLIENT_ID,
     KEY_ID,
+    NONCE,
     SUBJECT,
     at_hash,
     discovery_document,
@@ -49,16 +52,22 @@ async def verify(
     client: RelyingParty,
     token: str,
     *,
-    nonce: str | None = None,
+    nonce: str = NONCE,
     access_token: str | None = None,
-    expected_subject: str | None = None,
+    max_age: int | None = None,
 ) -> dict[str, Any]:
-    """Verify an ID token, saying None for every optional check by default."""
+    """Verify the ID token of a sign-in, with the test nonce by default."""
     return await client.verify_id_token(
-        token,
-        nonce=nonce,
-        access_token=access_token,
-        expected_subject=expected_subject,
+        token, nonce=nonce, access_token=access_token, max_age=max_age
+    )
+
+
+async def refreshed(
+    client: RelyingParty, token: str, original_claims: dict[str, Any]
+) -> dict[str, Any]:
+    """Verify an ID token returned by refresh against the claims of the sign-in."""
+    return await client.verify_id_token(
+        token, original_claims=original_claims, access_token=None
     )
 
 
@@ -261,10 +270,11 @@ async def test_verify_id_token_refuses_another_subject(
     rp: RelyingParty, idp: FakeProvider
 ) -> None:
     """Test a refreshed ID token must keep the subject of the session."""
+    original = id_token_claims(idp.issuer)
     token = make_id_token(idp.issuer, sub="someone-else")
 
     with pytest.raises(OidcSubjectChangedError) as err:
-        await verify(rp, token, expected_subject=SUBJECT)
+        await refreshed(rp, token, original)
     assert err.value.reason is IdTokenErrorReason.SUBJECT_CHANGED
     assert (await verify(rp, token))["sub"] == "someone-else"
 
@@ -546,13 +556,10 @@ async def test_malformed_token(rp: RelyingParty, idp: FakeProvider, token: str) 
         pytest.param({"iat": None}, IdTokenErrorReason.MISSING_CLAIM, id="no-iat"),
         pytest.param({"iss": None}, IdTokenErrorReason.MISSING_CLAIM, id="no-iss"),
         pytest.param({"aud": None}, IdTokenErrorReason.MISSING_CLAIM, id="no-aud"),
-        pytest.param(
-            {"iss": [None]}, IdTokenErrorReason.ISSUER_MISMATCH, id="iss-list"
-        ),
-        pytest.param(
-            {"iss": {"a": 1}}, IdTokenErrorReason.ISSUER_MISMATCH, id="iss-object"
-        ),
-        pytest.param({"iss": 1}, IdTokenErrorReason.ISSUER_MISMATCH, id="iss-number"),
+        pytest.param({"iss": [None]}, IdTokenErrorReason.INVALID, id="iss-list"),
+        pytest.param({"iss": {"a": 1}}, IdTokenErrorReason.INVALID, id="iss-object"),
+        pytest.param({"iss": 1}, IdTokenErrorReason.INVALID, id="iss-number"),
+        pytest.param({"iss": "other"}, IdTokenErrorReason.ISSUER_MISMATCH, id="iss"),
         pytest.param({"azp": ""}, IdTokenErrorReason.AZP_MISMATCH, id="azp-empty"),
     ],
 )
@@ -572,13 +579,13 @@ async def test_claim_failures(
 async def test_iss_list_is_refused_with_aliases(
     session: ClientSession, idp: FakeProvider
 ) -> None:
-    """Test a list iss ends as issuer_mismatch, not TypeError, with aliases set."""
+    """Test a list iss is invalid, not a TypeError, with aliases set."""
     client = make_rp(session, idp, issuer_aliases=("a", "b"))
 
     with pytest.raises(OidcIdTokenError) as err:
         await verify(client, make_id_token(idp.issuer, iss=["a"]))
 
-    assert err.value.reason is IdTokenErrorReason.ISSUER_MISMATCH
+    assert err.value.reason is IdTokenErrorReason.INVALID
 
 
 async def test_issuer_alias_is_accepted(
@@ -612,13 +619,172 @@ async def test_audiences_accepted(
     assert claims["sub"] == SUBJECT
 
 
-async def test_nonce_none_does_not_look_at_the_claim(
+@pytest.mark.parametrize(
+    ("nonce", "original_claims"),
+    [(None, None), (NONCE, {"sub": SUBJECT})],
+    ids=["neither", "both"],
+)
+async def test_nonce_or_original_claims(
+    rp: RelyingParty,
+    idp: FakeProvider,
+    nonce: str | None,
+    original_claims: dict[str, Any] | None,
+) -> None:
+    """Test exactly one of nonce and original_claims is required, before any I/O."""
+    with pytest.raises(OidcConfigurationError, match="exactly one"):
+        await rp.verify_id_token(
+            make_id_token(idp.issuer),
+            nonce=nonce,
+            original_claims=original_claims,
+            access_token=None,
+        )
+
+    assert not idp.requests
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {},
+        {"nonce": None},
+        {"auth_time": None},
+        {"iat": int(time.time()) + 5},
+        {"aud": [CLIENT_ID]},
+        {"at_hash": "not-checked-without-access-token"},
+    ],
+    ids=["same", "no-nonce", "no-auth-time", "new-iat", "aud-as-list", "at-hash"],
+)
+async def test_refreshed_token_accepted(
+    rp: RelyingParty, idp: FakeProvider, changes: dict[str, Any]
+) -> None:
+    """Test a refreshed ID token that keeps what OpenID Connect Core 12.2 asks."""
+    original = id_token_claims(idp.issuer, auth_time=1_700_000_000)
+    members: dict[str, Any] = {"auth_time": 1_700_000_000} | changes
+    token = make_id_token(idp.issuer, **members)
+
+    assert (await refreshed(rp, token, original))["sub"] == SUBJECT
+
+
+@pytest.mark.parametrize(
+    ("original", "changes", "reason"),
+    [
+        pytest.param(
+            {}, {"nonce": "other"}, IdTokenErrorReason.NONCE_MISMATCH, id="nonce"
+        ),
+        pytest.param(
+            {"nonce": None}, {}, IdTokenErrorReason.NONCE_MISMATCH, id="nonce-added"
+        ),
+        pytest.param(
+            {},
+            {"auth_time": 1_700_000_001},
+            IdTokenErrorReason.CHANGED_ON_REFRESH,
+            id="auth-time",
+        ),
+        pytest.param(
+            {},
+            {"azp": CLIENT_ID},
+            IdTokenErrorReason.CHANGED_ON_REFRESH,
+            id="azp-added",
+        ),
+        pytest.param(
+            {"azp": CLIENT_ID}, {}, IdTokenErrorReason.CHANGED_ON_REFRESH, id="azp-gone"
+        ),
+        pytest.param(
+            {"aud": [CLIENT_ID, "other"], "azp": CLIENT_ID},
+            {"azp": CLIENT_ID},
+            IdTokenErrorReason.CHANGED_ON_REFRESH,
+            id="aud",
+        ),
+        pytest.param(
+            {"aud": 1}, {}, IdTokenErrorReason.CHANGED_ON_REFRESH, id="aud-unreadable"
+        ),
+        pytest.param(
+            {"iss": "alias"}, {}, IdTokenErrorReason.CHANGED_ON_REFRESH, id="iss"
+        ),
+        pytest.param(
+            {"sub": None}, {}, IdTokenErrorReason.SUBJECT_CHANGED, id="no-sub"
+        ),
+    ],
+)
+async def test_refreshed_token_refused(
+    rp: RelyingParty,
+    idp: FakeProvider,
+    original: dict[str, Any],
+    changes: dict[str, Any],
+    reason: IdTokenErrorReason,
+) -> None:
+    """Test a refreshed ID token that changed what it has to keep."""
+    claims = id_token_claims(idp.issuer, auth_time=1_700_000_000) | original
+    members: dict[str, Any] = {"auth_time": 1_700_000_000} | changes
+    token = make_id_token(idp.issuer, **members)
+
+    with pytest.raises(OidcIdTokenError) as err:
+        await refreshed(rp, token, claims)
+
+    assert err.value.reason is reason
+
+
+async def test_refreshed_token_names_every_change(
+    session: ClientSession, idp: FakeProvider
+) -> None:
+    """Test the message lists every claim that changed."""
+    client = make_rp(session, idp, trusted_audiences=("x",))
+    original = id_token_claims(idp.issuer, auth_time=1)
+    token = make_id_token(idp.issuer, auth_time=2, aud=[CLIENT_ID, "x"], azp=CLIENT_ID)
+
+    with pytest.raises(OidcIdTokenError, match="changed azp, aud, auth_time"):
+        await refreshed(client, token, original)
+
+
+@pytest.mark.parametrize(
+    ("auth_time", "max_age", "reason"),
+    [
+        (0, 3600, None),
+        # The leeway of 30 seconds applies.
+        (-3600 - 29, 3600, None),
+        (-3600 - 31, 3600, IdTokenErrorReason.AUTH_TIME_TOO_OLD),
+        (-1, 0, None),
+        (-31, 0, IdTokenErrorReason.AUTH_TIME_TOO_OLD),
+        (None, 3600, IdTokenErrorReason.MISSING_CLAIM),
+    ],
+)
+async def test_max_age_checks_auth_time(
+    rp: RelyingParty,
+    idp: FakeProvider,
+    auth_time: int | None,
+    max_age: int,
+    reason: IdTokenErrorReason | None,
+) -> None:
+    """Test auth_time is required and recent enough when max_age was asked for."""
+    now = int(time.time())
+    token = make_id_token(
+        idp.issuer, auth_time=None if auth_time is None else now + auth_time
+    )
+
+    if reason is None:
+        assert (await verify(rp, token, max_age=max_age))["sub"] == SUBJECT
+        return
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(rp, token, max_age=max_age)
+    assert err.value.reason is reason
+
+
+async def test_auth_time_unchecked_without_max_age(
     rp: RelyingParty, idp: FakeProvider
 ) -> None:
-    """Test a refreshed ID token is verified without a nonce."""
-    claims = await verify(rp, make_id_token(idp.issuer, nonce="whatever"))
+    """Test an old auth_time passes when no max_age was asked for."""
+    assert (await verify(rp, make_id_token(idp.issuer, auth_time=1)))["auth_time"] == 1
 
-    assert claims["nonce"] == "whatever"
+
+@pytest.mark.parametrize("max_age", [-1, True, 1.5, "60"])
+async def test_max_age_must_be_seconds(
+    rp: RelyingParty, idp: FakeProvider, max_age: Any
+) -> None:
+    """Test a max_age that is not a whole number of seconds is refused."""
+    with pytest.raises(OidcConfigurationError, match="max_age"):
+        await verify(rp, make_id_token(idp.issuer), max_age=max_age)
+
+    assert not idp.requests
 
 
 async def test_nonce_required_when_given(rp: RelyingParty, idp: FakeProvider) -> None:
@@ -666,20 +832,47 @@ async def test_at_hash_null_is_not_checked(rp: RelyingParty, idp: FakeProvider) 
     assert claims["at_hash"] is None
 
 
-async def test_eddsa_at_hash_is_accepted_with_a_warning(
-    session: ClientSession, provider: FakeProvider, caplog: pytest.LogCaptureFixture
+async def test_eddsa_at_hash_is_sha512(
+    session: ClientSession, provider: FakeProvider
 ) -> None:
-    """Test EdDSA, which has no defined digest, accepts at_hash and warns."""
+    """Test EdDSA on Ed25519 checks at_hash with SHA-512."""
     client = _client_with_jwk(
         session, provider, jwk("EdDSA"), id_token_signing_alg_values_supported=["EdDSA"]
     )
-    token = make_id_token(provider.issuer, algorithm="EdDSA", at_hash="anything")
+    matching = make_id_token(
+        provider.issuer, algorithm="EdDSA", at_hash=at_hash("at", "EdDSA")
+    )
+    sha256 = make_id_token(provider.issuer, algorithm="EdDSA", at_hash=at_hash("at"))
 
-    with caplog.at_level(logging.WARNING):
-        claims = await verify(client, token, access_token="at")
+    assert (await verify(client, matching, access_token="at"))["sub"] == SUBJECT
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(client, sha256, access_token="at")
+    assert err.value.reason is IdTokenErrorReason.AT_HASH_MISMATCH
 
-    assert claims["sub"] == SUBJECT
-    assert "binding is unverified" in caplog.text
+
+async def test_eddsa_on_ed448_is_refused(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test an Ed448 key, whose at_hash has no settled hash, is refused for EdDSA."""
+    key = ed448.Ed448PrivateKey.generate()
+    public = json.loads(jwt.get_algorithm_by_name("EdDSA").to_jwk(key.public_key()))
+    client = _client_with_jwk(
+        session,
+        provider,
+        public | {"kid": KEY_ID, "alg": "EdDSA", "use": "sig"},
+        id_token_signing_alg_values_supported=["EdDSA"],
+    )
+    token = sign_raw(
+        {"alg": "EdDSA", "kid": KEY_ID},
+        json.dumps(id_token_claims(provider.issuer)).encode(),
+        algorithm="EdDSA",
+        key=key,
+    )
+
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(client, token)
+
+    assert err.value.reason is IdTokenErrorReason.KEY_TYPE_MISMATCH
 
 
 @pytest.mark.parametrize(
@@ -719,20 +912,86 @@ async def test_metadata_failure_passes_through(
         await verify(client, make_id_token(provider.issuer))
 
 
-async def test_failed_key_set_fetch_keeps_the_cache(
-    rp: RelyingParty, idp: FakeProvider, clock: Clock
+async def test_stale_key_set_is_used_while_the_provider_fails(
+    rp: RelyingParty,
+    idp: FakeProvider,
+    clock: Clock,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """Test a failed refetch leaves the cached key set as it was."""
+    """Test an expired key set is used after a transient failure, then retried."""
     await verify(rp, make_id_token(idp.issuer))
     clock.tick(rp.policy.jwks_ttl)
     idp.reply("GET", "/jwks", Reply(status=503))
 
-    with pytest.raises(OidcTransientError):
-        await verify(rp, make_id_token(idp.issuer))
+    with caplog.at_level(logging.WARNING):
+        assert (await verify(rp, make_id_token(idp.issuer)))["sub"] == SUBJECT
+    assert "Could not refresh the key set" in caplog.text
+    assert len(idp.requests_to("/jwks")) == 2
+
+    # No new attempt until the retry interval has passed.
+    clock.tick(rp.policy.jwks_refetch_cooldown - 1)
+    await verify(rp, make_id_token(idp.issuer))
+    assert len(idp.requests_to("/jwks")) == 2
+
     idp.serve_keys()
     clock.tick(1)
+    await verify(rp, make_id_token(idp.issuer))
+    assert len(idp.requests_to("/jwks")) == 3
 
-    assert (await verify(rp, make_id_token(idp.issuer)))["sub"] == SUBJECT
+
+async def test_stale_key_set_expires(
+    rp: RelyingParty, idp: FakeProvider, clock: Clock
+) -> None:
+    """Test a key set older than its TTL plus max_stale is not used."""
+    await verify(rp, make_id_token(idp.issuer))
+    clock.tick(rp.policy.jwks_ttl + rp.policy.max_stale)
+    idp.reply("GET", "/jwks", Reply(status=503))
+
+    with pytest.raises(OidcTransientError):
+        await verify(rp, make_id_token(idp.issuer))
+
+
+async def test_without_max_stale_nothing_stale_is_used(
+    session: ClientSession, idp: FakeProvider, clock: Clock
+) -> None:
+    """Test max_stale=0 raises as soon as the TTL has passed."""
+    client = make_rp(session, idp, policy=Policy(max_stale=0))
+    await verify(client, make_id_token(idp.issuer))
+    clock.tick(client.policy.jwks_ttl)
+    idp.reply("GET", "/jwks", Reply(status=503))
+
+    with pytest.raises(OidcTransientError):
+        await verify(client, make_id_token(idp.issuer))
+
+
+async def test_stale_is_only_for_transient_errors(
+    rp: RelyingParty, idp: FakeProvider, clock: Clock
+) -> None:
+    """Test a key set the provider now serves broken is not replaced by the old one."""
+    await verify(rp, make_id_token(idp.issuer))
+    clock.tick(rp.policy.jwks_ttl)
+    idp.reply("GET", "/jwks", Reply(status=404))
+
+    with pytest.raises(OidcDiscoveryError):
+        await verify(rp, make_id_token(idp.issuer))
+
+
+async def test_failed_refetch_for_an_unknown_key_starts_no_cooldown(
+    rp: RelyingParty, idp: FakeProvider, clock: Clock
+) -> None:
+    """Test a rotated key is found once the provider answers again."""
+    await verify(rp, make_id_token(idp.issuer))
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    idp.reply("GET", "/jwks", Reply(status=503))
+    token = make_id_token(idp.issuer, key=rotated, headers={"kid": "rotated"})
+
+    # The refetch for an unknown key has to succeed: its failure is raised.
+    with pytest.raises(OidcTransientError):
+        await verify(rp, token)
+    idp.serve_keys(jwk(), public_jwk(rotated) | {"kid": "rotated", "alg": "RS256"})
+    clock.tick(1)
+
+    assert (await verify(rp, token))["sub"] == SUBJECT
 
 
 async def test_key_set_is_cached_until_the_ttl(
@@ -1304,3 +1563,30 @@ async def test_time_claims_accept_numbers(
     claims = await verify(rp, _time_claim_token(idp.issuer, name, value))
 
     assert claims[name] == value
+
+
+async def test_concurrent_unknown_keys_share_one_refetch(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test callers waiting on the same refetch do not each fetch again."""
+    await verify(rp, make_id_token(idp.issuer))
+    rotated = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    idp.serve_keys(jwk(), public_jwk(rotated) | {"kid": "rotated", "alg": "RS256"})
+    token = make_id_token(idp.issuer, key=rotated, headers={"kid": "rotated"})
+
+    results = await asyncio.gather(verify(rp, token), verify(rp, token))
+
+    assert [claims["sub"] for claims in results] == [SUBJECT, SUBJECT]
+    assert len(idp.requests_to("/jwks")) == 2
+
+
+async def test_documents_are_asked_for_as_json(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test discovery and the key set are fetched with an Accept header."""
+    await verify(rp, make_id_token(idp.issuer))
+
+    assert idp.requests_to(DISCOVERY_PATH)[0].headers["Accept"] == "application/json"
+    assert idp.requests_to("/jwks")[0].headers["Accept"] == (
+        "application/jwk-set+json, application/json"
+    )
