@@ -34,7 +34,8 @@ def test_parsed() -> None:
             revocation_endpoint=f"{BASE}/revoke",
             token_endpoint_auth_methods_supported=["client_secret_post"],
             revocation_endpoint_auth_methods_supported=["client_secret_basic"],
-            scopes_supported=["not", 1, "checked"],
+            scopes_supported=["openid", "email"],
+            response_types_supported=["code"],
             code_challenge_methods_supported=["plain", "S256"],
             authorization_response_iss_parameter_supported=True,
             end_session_endpoint="http://not-checked.example.com",
@@ -53,6 +54,8 @@ def test_parsed() -> None:
         revocation_endpoint_auth_methods_supported=("client_secret_basic",),
         code_challenge_methods_supported=("plain", "S256"),
         authorization_response_iss_parameter_supported=True,
+        scopes_supported=("openid", "email"),
+        response_types_supported=("code",),
     )
 
 
@@ -74,6 +77,13 @@ def test_minimal() -> None:
     assert metadata.revocation_endpoint_auth_methods_supported == ()
     assert metadata.code_challenge_methods_supported == ()
     assert metadata.authorization_response_iss_parameter_supported is False
+
+
+@pytest.mark.parametrize("value", [None, "openid", ["openid", 1], {"a": "b"}])
+@pytest.mark.parametrize("name", ["scopes_supported", "response_types_supported"])
+def test_informational_members_never_fail_discovery(name: str, value: Any) -> None:
+    """Test an unreadable informational member is read as an empty tuple."""
+    assert getattr(_parse(_document(**{name: value})), name) == ()
 
 
 @pytest.mark.parametrize("document", [[], "x", None, 1, True])

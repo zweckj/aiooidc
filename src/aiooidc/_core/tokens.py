@@ -45,13 +45,20 @@ class TokenResponse:
     scope: tuple[str, ...] | None = None
 
 
+@dataclass(frozen=True, kw_only=True, slots=True)
+class OidcTokenResponse(TokenResponse):
+    """The response to an OpenID Connect code exchange, which has an ID token."""
+
+    id_token: str = field(repr=False)
+
+
 def _string_member(body: Any, name: str) -> str | None:
     """Return a member of a JSON object body when it is a string."""
     value = body.get(name) if isinstance(body, dict) else None
     return value if isinstance(value, str) else None
 
 
-# Enough for any lifetime: 10**18 seconds is longer than the universe is old.
+# More than any real lifetime; int() refuses strings past 4300 digits.
 _MAX_EXPIRES_IN_DIGITS = 18
 
 
@@ -61,7 +68,6 @@ def _expires_in(value: object) -> int | None:
     Advisory only, so a quirk does not fail the response: some providers send
     the number as a string of digits.
     """
-    # Longer would be no lifetime, and int() refuses more than 4300 digits.
     if (
         isinstance(value, str)
         and value.isdecimal()
@@ -94,9 +100,7 @@ def _optional_token(
     return value
 
 
-def _parse_token_response(
-    body: Any, details: dict[str, Any], *, require_id_token: bool
-) -> TokenResponse:
+def _parse_token_response(body: Any, details: dict[str, Any]) -> TokenResponse:
     """Return the tokens of a successful response, or raise naming the field."""
     match body:
         # Sent to userinfo as a bearer, so any other token type is refused.
@@ -112,8 +116,6 @@ def _parse_token_response(
             raise _invalid("not a JSON object", details)
     id_token = _optional_token(body, "id_token", details)
     refresh_token = _optional_token(body, "refresh_token", details)
-    if require_id_token and id_token is None:
-        raise _invalid("id_token is required", details)
     return TokenResponse(
         access_token=access_token,
         id_token=id_token,
@@ -124,12 +126,9 @@ def _parse_token_response(
 
 
 def classify_token_response(
-    status: int, body: bytes, *, max_bytes: int, require_id_token: bool = False
+    status: int, body: bytes, *, max_bytes: int
 ) -> TokenResponse:
     """Return the tokens of a token endpoint response, or raise.
-
-    With ``require_id_token``, a successful response without an ID token is
-    refused, as OpenID Connect requires of the authorization code grant.
 
     The order matters: only invalid_grant, a revoked or expired grant, ends
     sessions. Any other refusal, such as invalid_client or a 403 from a proxy
@@ -173,4 +172,24 @@ def classify_token_response(
     if decoded is None:
         raise OidcTokenError("Token endpoint returned invalid JSON", **details)
     # Also refuses a 200 that carries an error instead of tokens.
-    return _parse_token_response(decoded, details, require_id_token=require_id_token)
+    return _parse_token_response(decoded, details)
+
+
+def require_id_token(tokens: TokenResponse) -> OidcTokenResponse:
+    """Return the tokens of a code exchange, which must carry an ID token.
+
+    OpenID Connect Core 3.1.3.3 requires it of the authorization code grant.
+    Only a 200 gets here, so that is the status of the error.
+    """
+    if tokens.id_token is None:
+        raise _invalid(
+            "id_token is required",
+            {"status": HTTPStatus.OK, "error": None, "error_description": None},
+        )
+    return OidcTokenResponse(
+        access_token=tokens.access_token,
+        id_token=tokens.id_token,
+        refresh_token=tokens.refresh_token,
+        expires_in=tokens.expires_in,
+        scope=tokens.scope,
+    )

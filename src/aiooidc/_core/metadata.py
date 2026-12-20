@@ -14,10 +14,12 @@ _REQUIRED = ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class ProviderMetadata:
-    """The parts of the discovery document that are used.
+    """A useful subset of the discovery document, not a conformance check.
 
-    A member that is not used is not read, so a quirk in it cannot fail
-    discovery.
+    The members the library relies on are checked strictly. ``scopes_supported``
+    and ``response_types_supported`` are informational, for applications that
+    call discover(): a value that is not a list of strings is read as (), so
+    a quirk in it cannot fail discovery. Other members are not read.
     """
 
     issuer: str
@@ -31,6 +33,8 @@ class ProviderMetadata:
     revocation_endpoint_auth_methods_supported: tuple[str, ...] = ()
     code_challenge_methods_supported: tuple[str, ...] = ()
     authorization_response_iss_parameter_supported: bool = False
+    scopes_supported: tuple[str, ...] = ()
+    response_types_supported: tuple[str, ...] = ()
 
 
 def _invalid(name: str, problem: str) -> OidcDiscoveryError:
@@ -67,6 +71,11 @@ def _string_array(document: dict[str, Any], name: str) -> tuple[str, ...]:
     if (strings := string_list(document[name])) is None:
         raise _invalid(name, "must be a list of strings")
     return strings
+
+
+def _informational_array(document: dict[str, Any], name: str) -> tuple[str, ...]:
+    """Return a list of strings the library does not use; unreadable is ()."""
+    return string_list(document.get(name)) or ()
 
 
 def _boolean(document: dict[str, Any], name: str) -> bool:
@@ -112,6 +121,10 @@ def _read_document(document: dict[str, Any], *, allow_http: bool) -> ProviderMet
         ),
         authorization_response_iss_parameter_supported=_boolean(
             document, "authorization_response_iss_parameter_supported"
+        ),
+        scopes_supported=_informational_array(document, "scopes_supported"),
+        response_types_supported=_informational_array(
+            document, "response_types_supported"
         ),
     )
 

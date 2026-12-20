@@ -5,11 +5,12 @@ from typing import Any
 
 import pytest
 
-from aiooidc._core.tokens import classify_token_response
+from aiooidc._core.tokens import classify_token_response, require_id_token
 from aiooidc.rp import (
     OidcError,
     OidcInvalidGrantError,
     OidcTokenError,
+    OidcTokenResponse,
     OidcTransientError,
     TokenResponse,
 )
@@ -262,8 +263,10 @@ def test_repr_hides_the_tokens() -> None:
 )
 def test_id_token_required(body: dict[str, Any]) -> None:
     """Test a required ID token that is absent or null is a token error."""
+    tokens = classify_token_response(200, _body(body), max_bytes=CAP)
+
     with pytest.raises(OidcTokenError, match="id_token") as err:
-        classify_token_response(200, _body(body), max_bytes=CAP, require_id_token=True)
+        require_id_token(tokens)
 
     assert type(err.value) is OidcTokenError
     assert err.value.status == 200
@@ -271,13 +274,20 @@ def test_id_token_required(body: dict[str, Any]) -> None:
 
 
 def test_id_token_not_required_by_default() -> None:
-    """Test the ID token stays optional unless required."""
+    """Test the ID token stays optional unless required, and is typed when it is."""
     assert classify_token_response(200, _body(OK), max_bytes=CAP) == TokenResponse(
         access_token="at"
     )
-    assert classify_token_response(
-        200, _body(OK | {"id_token": "id"}), max_bytes=CAP, require_id_token=True
-    ) == TokenResponse(access_token="at", id_token="id")
+    body = OK | {"id_token": "id", "refresh_token": "rt", "expires_in": 5, "scope": "a"}
+    required = require_id_token(
+        classify_token_response(200, _body(body), max_bytes=CAP)
+    )
+
+    assert required == OidcTokenResponse(
+        access_token="at", id_token="id", refresh_token="rt", expires_in=5, scope=("a",)
+    )
+    assert isinstance(required, TokenResponse)
+    assert "id" not in repr(required).replace("OidcTokenResponse", "")
 
 
 def test_provider_error_code_is_quoted() -> None:

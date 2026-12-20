@@ -173,6 +173,19 @@ async def test_bearer_get_rows(
     assert type(err.value) is error
 
 
+@pytest.mark.parametrize("status", [401, 403])
+async def test_rejected_token_carries_the_status(
+    session: ClientSession, provider: FakeProvider, status: int
+) -> None:
+    """Test a 401 (invalid token) and a 403 (insufficient scope) can be told apart."""
+    provider.reply("GET", "/user", Reply(status=status))
+
+    with pytest.raises(OidcAccessTokenRejectedError) as err:
+        await bearer_get_json(provider.url("/user"), "token", session=session)
+
+    assert err.value.status == status
+
+
 @pytest.mark.parametrize("body", [b"[1, 2]", b'"text"', b"null", b"1.5"])
 async def test_bearer_get_returns_any_json(
     session: ClientSession, provider: FakeProvider, body: bytes

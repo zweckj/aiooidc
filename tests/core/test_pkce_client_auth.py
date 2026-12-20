@@ -6,15 +6,15 @@ from urllib.parse import parse_qsl, quote_plus, unquote_plus, urlsplit
 
 import pytest
 
+from aiooidc._core.authorization import (
+    authorization_code_grant,
+    build_authorization_url,
+    compute_code_challenge,
+)
 from aiooidc._core.client_auth import (
     client_auth,
     require_client_auth_method,
     select_client_auth_method,
-)
-from aiooidc._core.pkce import (
-    authorization_code_grant,
-    build_authorization_url,
-    compute_code_challenge,
 )
 from aiooidc.rp import (
     ClientAuthMethod,

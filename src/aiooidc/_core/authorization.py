@@ -1,14 +1,22 @@
-"""PKCE (RFC 7636), the authorization URL and the authorization code grant."""
+"""The authorization request and its response, without I/O.
+
+PKCE (RFC 7636), the authorization URL, the checks of the callback and the
+authorization code grant.
+"""
 
 import base64
 from collections.abc import Mapping
 import hashlib
+import hmac
 import re
 import secrets
 
 from yarl import URL
 
-from aiooidc._core.errors import OidcConfigurationError
+from aiooidc._core.errors import (
+    OidcAuthorizationResponseError,
+    OidcConfigurationError,
+)
 from aiooidc._core.policy import PKCE_CHALLENGE_METHOD
 from aiooidc._core.tokens import GrantType
 
@@ -118,3 +126,64 @@ def build_authorization_url(
             )
         params.update(extra_params)
     return str(URL(authorization_endpoint).update_query(params))
+
+
+# 2**31 - 1 seconds, some 68 years: more is no limit, and it keeps
+# now - max_age a float that cannot overflow.
+_MAX_MAX_AGE = 2**31 - 1
+
+
+def require_max_age(max_age: int | None) -> None:
+    """Refuse a max_age that is not a whole number of seconds in range."""
+    if max_age is not None and (
+        isinstance(max_age, bool)
+        or not isinstance(max_age, int)
+        or not 0 <= max_age <= _MAX_MAX_AGE
+    ):
+        raise OidcConfigurationError(
+            f"max_age must be an int from 0 to {_MAX_MAX_AGE} seconds"
+        )
+
+
+# The parameters of the callback that complete_sign_in reads.
+_CALLBACK_PARAMS = ("state", "iss", "error", "error_description", "code")
+
+
+def read_callback(callback: Mapping[str, str]) -> dict[str, str]:
+    """Return the parameters of the callback that are read, each one string.
+
+    The callback is the browser's, so its values are checked whatever the
+    annotation says. A parameter sent twice is refused (RFC 6749 section 3.1)
+    when the mapping can tell, as a multidict such as aiohttp's
+    ``request.query`` can.
+    """
+    untrusted: Mapping[str, object] = callback
+    getall = getattr(callback, "getall", None)
+    params: dict[str, str] = {}
+    for name in _CALLBACK_PARAMS:
+        if name not in untrusted:
+            continue
+        if getall is not None and len(getall(name)) > 1:
+            raise OidcAuthorizationResponseError(
+                f"The callback has the {name} parameter more than once"
+            )
+        if not isinstance(value := untrusted[name], str):
+            raise OidcAuthorizationResponseError(
+                f"The {name} parameter of the callback is not a string"
+            )
+        params[name] = value
+    return params
+
+
+def require_nonempty(value: str | None, name: str) -> None:
+    """Refuse an empty or missing state or nonce, which would check nothing."""
+    if not value:
+        raise OidcConfigurationError(f"{name} must be a non-empty string")
+
+
+def state_matches(received: str | None, expected: str) -> bool:
+    """Return if the state of a callback is the stored one, in constant time."""
+    return received is not None and hmac.compare_digest(
+        received.encode("utf-8", "surrogatepass"),
+        expected.encode("utf-8", "surrogatepass"),
+    )

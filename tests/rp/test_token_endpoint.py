@@ -10,6 +10,7 @@ from aiooidc.rp import (
     ClientAuthMethod,
     OidcInvalidGrantError,
     OidcTokenError,
+    OidcTokenResponse,
     OidcTransientError,
     Policy,
     RelyingParty,
@@ -187,7 +188,7 @@ async def test_exchange_code_sends_the_grant(
         code="the-code", redirect_uri=REDIRECT_URI, code_verifier="v" * 43
     )
 
-    assert tokens == TokenResponse(
+    assert tokens == OidcTokenResponse(
         access_token="at", id_token="id", refresh_token="rt", expires_in=3600
     )
     request = idp.requests_to("/token")[-1]

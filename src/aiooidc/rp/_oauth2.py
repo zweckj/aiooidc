@@ -4,15 +4,15 @@ from collections.abc import Mapping, Sequence
 
 from aiohttp import ClientSession
 
+from aiooidc._core.authorization import (
+    authorization_code_grant,
+    build_authorization_url,
+    pkce_parameters,
+)
 from aiooidc._core.client_auth import (
     ClientAuthMethod,
     client_auth,
     require_client_auth_method,
-)
-from aiooidc._core.pkce import (
-    authorization_code_grant,
-    build_authorization_url,
-    pkce_parameters,
 )
 from aiooidc._core.policy import DEFAULT_POLICY, Policy, require_scopes
 from aiooidc._core.tokens import TokenResponse

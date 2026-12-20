@@ -103,7 +103,17 @@ class OidcInvalidGrantError(OidcTokenError):
 
 
 class OidcAccessTokenRejectedError(OidcError):
-    """Raised when a request with a bearer token gets status 401 or 403."""
+    """Raised when a request with a bearer token gets status 401 or 403.
+
+    ``status`` tells them apart (RFC 6750 section 3.1): a 401 is a token that
+    is invalid or expired, which a refresh may cure; a 403 is a token that
+    lacks the scope, which needs another authorization.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        """Initialize the error."""
+        super().__init__(message)
+        self.status = status
 
 
 class OidcRevocationError(OidcError):

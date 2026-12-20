@@ -98,6 +98,7 @@ def test_public_names() -> None:
             "RelyingParty",
             "SignIn",
             "SigningAlgorithm",
+            "OidcTokenResponse",
             "TokenResponse",
             "TokenTypeHint",
             "bearer_get_json",

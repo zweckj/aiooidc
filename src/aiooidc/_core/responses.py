@@ -69,7 +69,9 @@ def classify_bearer_response(
     if is_redirect(status):
         raise OidcError(f"The {endpoint} endpoint URL redirects elsewhere")
     if status in (HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN):
-        raise OidcAccessTokenRejectedError("The identity provider rejected the token")
+        raise OidcAccessTokenRejectedError(
+            f"The identity provider rejected the token ({status})", status=status
+        )
     if is_transient(status):
         raise OidcTransientError(f"{label} endpoint returned status {status}")
     if status != HTTPStatus.OK:

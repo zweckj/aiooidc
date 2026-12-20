@@ -632,7 +632,7 @@ async def test_nonce_or_original_claims(
 ) -> None:
     """Test exactly one of nonce and original_claims is required, before any I/O."""
     with pytest.raises(OidcConfigurationError, match="exactly one"):
-        await rp.verify_id_token(
+        await rp.verify_id_token(  # ty: ignore[no-matching-overload]  # the point of the test
             make_id_token(idp.issuer),
             nonce=nonce,
             original_claims=original_claims,

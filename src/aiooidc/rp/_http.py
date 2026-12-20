@@ -166,7 +166,6 @@ async def post_token_request(
     *,
     headers: Mapping[str, str],
     policy: Policy,
-    require_id_token: bool = False,
 ) -> TokenResponse:
     """Post to a token endpoint and parse the token response."""
     response = await _send(
@@ -184,7 +183,6 @@ async def post_token_request(
         response.status,
         response.body,
         max_bytes=policy.max_response_bytes,
-        require_id_token=require_id_token,
     )
 
 
