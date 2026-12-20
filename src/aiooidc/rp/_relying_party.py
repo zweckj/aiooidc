@@ -12,6 +12,7 @@ from aiooidc._core.authorization import (
     build_authorization_url,
     pkce_parameters,
     read_callback,
+    require_extra_params,
     require_max_age,
     require_nonempty,
     state_matches,
@@ -131,14 +132,14 @@ class RelyingParty(SessionOwner):
             self._fetch_metadata,
             ttl=policy.discovery_ttl,
             max_stale=policy.max_stale,
-            retry_interval=policy.jwks_refetch_cooldown,
+            retry_interval=policy.refetch_cooldown,
         )
         self._jwks = Cached(
             "key set",
             self._fetch_jwks,
             ttl=policy.jwks_ttl,
             max_stale=policy.max_stale,
-            retry_interval=policy.jwks_refetch_cooldown,
+            retry_interval=policy.refetch_cooldown,
         )
         # When the key set was last refetched for an unknown key id, on the
         # monotonic clock; None before the first time.
@@ -218,12 +219,13 @@ class RelyingParty(SessionOwner):
         the last authentication is older; pass the same value when the ID
         token is verified. ``extra_params`` are other parameters, such as
         prompt or login_hint; one that clashes with a parameter set here is
-        refused.
+        refused. Every argument is checked before the provider is asked for
+        anything.
         """
-        metadata = await self.metadata()
         require_nonempty(state, "state")
         require_nonempty(nonce, "nonce")
         require_max_age(max_age)
+        require_extra_params(extra_params)
         extra = {
             "scope": " ".join(self._scopes),
             "nonce": nonce,
@@ -231,6 +233,7 @@ class RelyingParty(SessionOwner):
         }
         if max_age is not None:
             extra["max_age"] = str(max_age)
+        metadata = await self.metadata()
         return build_authorization_url(
             metadata.authorization_endpoint,
             client_id=self._client_id,
@@ -473,6 +476,11 @@ class RelyingParty(SessionOwner):
             )
         if nonce is not None:
             require_nonempty(nonce, "nonce")
+        # auth_time of a refreshed token is the sign-in's, which ages.
+        if original_claims is not None and max_age is not None:
+            raise OidcConfigurationError(
+                "max_age applies to a sign-in, not to a refreshed ID token"
+            )
         require_max_age(max_age)
         metadata = await self.metadata()
         accepted = accepted_algorithms(
@@ -526,7 +534,7 @@ class RelyingParty(SessionOwner):
         now = time.monotonic()
         if key is None and (
             self._jwks_refetched_at is None
-            or now - self._jwks_refetched_at >= self._policy.jwks_refetch_cooldown
+            or now - self._jwks_refetched_at >= self._policy.refetch_cooldown
         ):
             key = select_key(await self._keys(fetched_after=now), kid)
             # From when the refetch ended, which may be long after it started.

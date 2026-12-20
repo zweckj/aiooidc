@@ -144,8 +144,8 @@ relies on and is not a conformance check of the provider's document.
     `test_configured_post_is_used_for_revocation` in
     [tests/rp/test_userinfo_revocation.py](../tests/rp/test_userinfo_revocation.py).
 25. A bearer request that gets 401 or 403 raises `OidcAccessTokenRejectedError` with that
-    `status`, so an invalid token (401) is told apart from an insufficient scope (403)
-    (RFC 6750 section 3.1). `test_rejected_token_carries_the_status` in
+    `status`. By RFC 6750 section 3.1 a 401 typically means an invalid or expired token
+    and a 403 an insufficient scope; the status alone does not prove which. `test_rejected_token_carries_the_status` in
     [tests/rp/test_userinfo_revocation.py](../tests/rp/test_userinfo_revocation.py).
     A bearer request refuses, before sending, an empty access token or one with a
     character outside `%x21-7E`. `test_bearer_get_refuses_a_token_outside_vschar` in

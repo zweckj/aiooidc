@@ -112,7 +112,7 @@ _BOUNDS: Final[Mapping[str, tuple[float, float]]] = MappingProxyType(
         "max_response_bytes": (1024, 8 * _MIB),
         "discovery_ttl": (60, 86400),
         "jwks_ttl": (60, 86400),
-        "jwks_refetch_cooldown": (1, 3600),
+        "refetch_cooldown": (1, 3600),
         "max_stale": (0, 7 * 86400),
     }
 )
@@ -185,7 +185,7 @@ class Policy:
     # Least time between two refetches for an unknown key id, and between two
     # attempts to refresh a cache the provider failed to answer, 1 to 3600
     # seconds.
-    jwks_refetch_cooldown: float = 60
+    refetch_cooldown: float = 60
     # How long past its TTL the discovery document or key set is still used
     # while the provider fails with a transient error, 0 to 604800 seconds; 0
     # never uses an expired one.

@@ -96,6 +96,12 @@ _RESERVED_PARAMS = frozenset(
 )
 
 
+def require_extra_params(extra_params: Mapping[str, str] | None) -> None:
+    """Refuse extra parameters that would set one the library owns."""
+    if extra_params and (clashes := sorted(_RESERVED_PARAMS & extra_params.keys())):
+        raise OidcConfigurationError(f"extra_params must not set {', '.join(clashes)}")
+
+
 def build_authorization_url(
     authorization_endpoint: str,
     *,

@@ -285,17 +285,34 @@ async def test_authorization_url_keeps_the_endpoint_query(
     ]
 
 
-async def test_authorization_url_fetches_metadata_first(
-    session: ClientSession, provider: FakeProvider
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"code_verifier": "short"},
+        {"state": ""},
+        {"nonce": ""},
+        {"max_age": -1},
+        {"extra_params": {"nonce": "x"}},
+    ],
+    ids=["verifier", "state", "nonce", "max-age", "extra-params"],
+)
+async def test_authorization_url_checks_arguments_first(
+    session: ClientSession, provider: FakeProvider, kwargs: dict[str, Any]
 ) -> None:
-    """Test a bad verifier on an unreachable provider is the discovery error."""
+    """Test a bad argument is refused before the provider is asked for anything."""
     provider.reply("GET", DISCOVERY_PATH, Reply(status=503))
     client = make_rp(session, provider)
+    arguments: dict[str, Any] = {
+        "redirect_uri": REDIRECT_URI,
+        "state": "s",
+        "nonce": "n",
+        "code_verifier": CODE_VERIFIER,
+    } | kwargs
 
-    with pytest.raises(OidcTransientError):
-        await client.authorization_url(
-            redirect_uri=REDIRECT_URI, state="s", nonce="n", code_verifier="short"
-        )
+    with pytest.raises(OidcConfigurationError):
+        await client.authorization_url(**arguments)
+
+    assert not provider.requests
 
 
 async def test_authorization_url_max_age_and_extra_params(

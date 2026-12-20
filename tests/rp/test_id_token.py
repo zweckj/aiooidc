@@ -294,7 +294,7 @@ async def test_unknown_key_ids_refetch_once_per_window(
         assert err.value.reason is IdTokenErrorReason.UNKNOWN_KEY
     assert len(idp.requests_to("/jwks")) == 2
 
-    clock.tick(rp.policy.jwks_refetch_cooldown)
+    clock.tick(rp.policy.refetch_cooldown)
     with pytest.raises(OidcIdTokenError) as err:
         await verify(rp, bogus)
     assert err.value.reason is IdTokenErrorReason.UNKNOWN_KEY
@@ -777,6 +777,21 @@ async def test_max_age_checks_auth_time(
     assert err.value.reason is reason
 
 
+async def test_max_age_does_not_apply_to_a_refresh(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test max_age with original_claims is refused, as the overloads say."""
+    with pytest.raises(OidcConfigurationError, match="max_age"):
+        await rp.verify_id_token(
+            make_id_token(idp.issuer),
+            original_claims=id_token_claims(idp.issuer),
+            access_token=None,
+            max_age=60,  # ty: ignore[invalid-argument-type]  # the point of the test
+        )
+
+    assert not idp.requests
+
+
 async def test_empty_nonce_is_refused(rp: RelyingParty, idp: FakeProvider) -> None:
     """Test nonce="" is refused, rather than matched against an empty claim."""
     with pytest.raises(OidcConfigurationError, match="nonce"):
@@ -945,7 +960,7 @@ async def test_stale_key_set_is_used_while_the_provider_fails(
     assert len(idp.requests_to("/jwks")) == 2
 
     # No new attempt until the retry interval has passed.
-    clock.tick(rp.policy.jwks_refetch_cooldown - 1)
+    clock.tick(rp.policy.refetch_cooldown - 1)
     await verify(rp, make_id_token(idp.issuer))
     assert len(idp.requests_to("/jwks")) == 2
 
@@ -1624,7 +1639,7 @@ async def test_cooldown_starts_when_the_refetch_ends(
 
     with pytest.raises(OidcIdTokenError):
         await verify(rp, bogus)
-    clock.tick(rp.policy.jwks_refetch_cooldown - 1)
+    clock.tick(rp.policy.refetch_cooldown - 1)
     with pytest.raises(OidcIdTokenError):
         await verify(rp, bogus)
 

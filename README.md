@@ -40,19 +40,9 @@ pip install aiooidc
 ```python
 import secrets
 from collections.abc import Mapping
-from dataclasses import dataclass
 from typing import Any
 
-from aiooidc.rp import (
-    IdTokenErrorReason,
-    OidcAuthorizationResponseError,
-    OidcError,
-    OidcIdTokenError,
-    OidcInvalidGrantError,
-    RelyingParty,
-    TokenTypeHint,
-    generate_code_verifier,
-)
+from aiooidc.rp import OidcError, RelyingParty, generate_code_verifier
 
 REDIRECT_URI = "https://app.example.com/auth/callback"
 
@@ -66,14 +56,6 @@ rp = RelyingParty(
 )
 
 
-@dataclass
-class UserSession:
-    """What the application keeps for a signed-in user."""
-
-    claims: dict[str, Any]  # of the ID token of the sign-in
-    refresh_token: str | None
-
-
 async def start_sign_in(browser: dict[str, str]) -> str:
     """Return the URL to send the browser to; browser is its session storage."""
     browser["state"] = secrets.token_urlsafe()
@@ -84,17 +66,16 @@ async def start_sign_in(browser: dict[str, str]) -> str:
         state=browser["state"],
         nonce=browser["nonce"],
         code_verifier=browser["verifier"],
-        extra_params={"prompt": "select_account"},  # optional
     )
 
 
 async def finish_sign_in(
     browser: dict[str, str], query: Mapping[str, str]
-) -> UserSession | None:
-    """Complete the sign-in from the callback's query, such as request.query."""
+) -> dict[str, Any] | None:
+    """Return the ID token claims for the callback's query, such as request.query."""
     try:
         # Checks the state, the issuer and an error response, exchanges the
-        # code and verifies the ID token. Each value is used once.
+        # code and verifies the ID token. Each stored value is used once.
         result = await rp.complete_sign_in(
             query,
             state=browser.pop("state"),
@@ -102,50 +83,9 @@ async def finish_sign_in(
             code_verifier=browser.pop("verifier"),
             redirect_uri=REDIRECT_URI,
         )
-    except OidcAuthorizationResponseError as err:
-        if err.error == "access_denied":
-            ...  # the user declined
-        return None
-    except OidcIdTokenError as err:
-        if err.reason is IdTokenErrorReason.EXPIRED:
-            ...  # for example, check the server's clock
-        return None
     except OidcError:
         return None  # the sign-in failed: refuse it
-    return UserSession(claims=result.claims, refresh_token=result.tokens.refresh_token)
-
-
-async def access_token(user: UserSession) -> str | None:
-    """Return a fresh access token, or None when the user has to sign in again."""
-    if user.refresh_token is None:
-        return None
-    try:
-        tokens = await rp.refresh(user.refresh_token)
-        if tokens.id_token is not None:
-            # A refreshed ID token is held to the one of the sign-in.
-            await rp.verify_id_token(
-                tokens.id_token,
-                original_claims=user.claims,
-                access_token=tokens.access_token,
-            )
-    except OidcInvalidGrantError:
-        user.refresh_token = None  # the grant is gone for good
-        return None
-    # RFC 6749 section 6: a new refresh token replaces the old one.
-    if tokens.refresh_token is not None:
-        user.refresh_token = tokens.refresh_token
-    return tokens.access_token
-
-
-async def sign_out(user: UserSession) -> None:
-    """End the application's session, and revoke its refresh token.
-
-    Revocation (RFC 7009) only invalidates the token. It does not end the
-    user's session at the provider: RP-initiated logout is not supported.
-    """
-    if user.refresh_token is not None:
-        await rp.revoke(user.refresh_token, token_type_hint=TokenTypeHint.REFRESH_TOKEN)
-        user.refresh_token = None
+    return result.claims
 ```
 
 `complete_sign_in` is the other half of `authorization_url`. Its parts stay public:
@@ -156,11 +96,70 @@ async def sign_out(user: UserSession) -> None:
 - Pass the access token that came with the ID token to check its `at_hash`, or `None`.
 - To ask for a recent authentication, pass the same `max_age` to `authorization_url` and
   to `complete_sign_in`: the ID token must then carry an `auth_time` no older than that.
+  `max_age` does not apply to a refreshed ID token, whose `auth_time` is the sign-in's.
+- Arguments are checked before the provider is asked for anything, and a bad one raises
+  `OidcConfigurationError`.
 - `extra_params` takes parameters such as `prompt`, `login_hint`, `ui_locales` or
-  `acr_values`. It cannot set a parameter the library sets or relies on.
+  `acr_values`, for example `extra_params={"prompt": "select_account"}`. It cannot set a
+  parameter the library sets or relies on.
 - `exchange_code` returns an `OidcTokenResponse`, whose `id_token` is always a string.
   `TokenResponse` also carries `expires_in` and the granted `scope` when the provider sends
   them; neither is used to decide anything.
+
+## Token lifecycle
+
+Keep the claims of the sign-in and its refresh token. After a refresh, a returned
+refresh token replaces the old one (RFC 6749 section 6), and a returned ID token is held
+to the one of the sign-in.
+
+```python
+from dataclasses import dataclass
+from typing import Any
+
+from aiooidc.rp import OidcInvalidGrantError, RelyingParty, SignIn, TokenTypeHint
+
+
+@dataclass
+class UserSession:
+    """What the application keeps for a signed-in user."""
+
+    claims: dict[str, Any]  # of the ID token of the sign-in
+    refresh_token: str | None
+
+    @classmethod
+    def from_sign_in(cls, result: SignIn) -> "UserSession":
+        return cls(claims=result.claims, refresh_token=result.tokens.refresh_token)
+
+
+async def access_token(rp: RelyingParty, user: UserSession) -> str | None:
+    """Return a fresh access token, or None when the user has to sign in again."""
+    if user.refresh_token is None:
+        return None
+    try:
+        tokens = await rp.refresh(user.refresh_token)
+        if tokens.id_token is not None:
+            await rp.verify_id_token(
+                tokens.id_token,
+                original_claims=user.claims,
+                access_token=tokens.access_token,
+            )
+    except OidcInvalidGrantError:
+        user.refresh_token = None  # the grant is gone for good
+        return None
+    if tokens.refresh_token is not None:
+        user.refresh_token = tokens.refresh_token
+    return tokens.access_token
+
+
+async def sign_out(rp: RelyingParty, user: UserSession) -> None:
+    """End the application's session, and revoke its refresh token."""
+    if user.refresh_token is not None:
+        await rp.revoke(user.refresh_token, token_type_hint=TokenTypeHint.REFRESH_TOKEN)
+        user.refresh_token = None
+```
+
+Revocation (RFC 7009) only invalidates the token. It does not end the user's session at
+the provider: RP-initiated logout is not supported.
 
 ## Sessions
 
@@ -184,12 +183,49 @@ Which error says what is part of the API:
 | `OidcTokenError` | Any other refusal by the token endpoint; `status`, `error`, `error_description` |
 | `OidcIdTokenError` | The ID token was refused; `reason` is an `IdTokenErrorReason` |
 | `OidcSubjectChangedError` | A refreshed ID token names another user |
-| `OidcAccessTokenRejectedError` | A bearer request got 401 (invalid token) or 403 (insufficient scope); see `status` |
+| `OidcAccessTokenRejectedError` | A bearer request got 401 (typically an invalid or expired token) or 403 (typically an insufficient scope); see `status` |
 | `OidcRevocationError` | The revocation endpoint refused the request |
 
 All of them derive from `OidcError`. The fixed sets of values (`ClientAuthMethod`,
 `IdTokenErrorReason`, `SigningAlgorithm`, `TokenTypeHint`) are `StrEnum`s, so a member
 also equals its plain string.
+
+```python
+from collections.abc import Mapping
+
+from aiooidc.rp import (
+    IdTokenErrorReason,
+    OidcAuthorizationResponseError,
+    OidcIdTokenError,
+    OidcTransientError,
+    RelyingParty,
+    SignIn,
+)
+
+
+async def complete(
+    rp: RelyingParty, query: Mapping[str, str], stored: dict[str, str]
+) -> SignIn | None:
+    try:
+        return await rp.complete_sign_in(
+            query,
+            state=stored["state"],
+            nonce=stored["nonce"],
+            code_verifier=stored["verifier"],
+            redirect_uri=stored["redirect_uri"],
+        )
+    except OidcAuthorizationResponseError as err:
+        if err.error == "access_denied":
+            ...  # the user declined at the provider
+        return None
+    except OidcIdTokenError as err:
+        if err.reason is IdTokenErrorReason.EXPIRED:
+            ...  # for example, check the server's clock
+        return None
+    except OidcTransientError:
+        ...  # the provider is unreachable: ask the user to try again later
+        return None
+```
 
 ## What the application must do
 

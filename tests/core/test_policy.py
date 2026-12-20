@@ -21,7 +21,7 @@ BOUNDS = {
     "max_response_bytes": (1024, 8 * 1024 * 1024),
     "discovery_ttl": (60, 86400),
     "jwks_ttl": (60, 86400),
-    "jwks_refetch_cooldown": (1, 3600),
+    "refetch_cooldown": (1, 3600),
     "max_stale": (0, 7 * 86400),
 }
 
@@ -36,7 +36,7 @@ def test_documented_defaults() -> None:
         "max_response_bytes": 256 * 1024,
         "discovery_ttl": 3600,
         "jwks_ttl": 3600,
-        "jwks_refetch_cooldown": 60,
+        "refetch_cooldown": 60,
         "max_stale": 86400,
         "allow_insecure_transport": False,
     }
