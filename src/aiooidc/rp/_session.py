@@ -5,7 +5,15 @@ from contextlib import asynccontextmanager
 from types import TracebackType
 from typing import Self
 
-from aiohttp import ClientSession
+from aiohttp import ClientSession, DummyCookieJar
+
+
+def _new_session() -> ClientSession:
+    """Return a session of the library's own, which keeps no cookies.
+
+    A provider's cookies are the browser's business, never the server's.
+    """
+    return ClientSession(cookie_jar=DummyCookieJar())
 
 
 class SessionOwner:
@@ -24,7 +32,7 @@ class SessionOwner:
     def _client_session(self) -> ClientSession:
         """Return the session every request of this client goes through."""
         if self._session is None:
-            self._session = ClientSession()
+            self._session = _new_session()
         return self._session
 
     async def close(self) -> None:
@@ -59,5 +67,5 @@ async def session_for_call(
     if session is not None:
         yield session
         return
-    async with ClientSession() as owned:
+    async with _new_session() as owned:
         yield owned

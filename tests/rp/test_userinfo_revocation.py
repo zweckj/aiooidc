@@ -173,6 +173,19 @@ async def test_bearer_get_rows(
     assert type(err.value) is error
 
 
+@pytest.mark.parametrize("status", [401, 403])
+async def test_rejected_token_carries_the_status(
+    session: ClientSession, provider: FakeProvider, status: int
+) -> None:
+    """Test a 401 (invalid token) and a 403 (insufficient scope) can be told apart."""
+    provider.reply("GET", "/user", Reply(status=status))
+
+    with pytest.raises(OidcAccessTokenRejectedError) as err:
+        await bearer_get_json(provider.url("/user"), "token", session=session)
+
+    assert err.value.status == status
+
+
 @pytest.mark.parametrize("body", [b"[1, 2]", b'"text"', b"null", b"1.5"])
 async def test_bearer_get_returns_any_json(
     session: ClientSession, provider: FakeProvider, body: bytes
@@ -201,6 +214,38 @@ async def test_bearer_get_replaces_the_callers_authorization(
     request = provider.requests_to("/user")[-1]
     assert request.headers.getall("Authorization") == ["Bearer token"]  # ty: ignore[missing-attribute]  # a CIMultiDictProxy at runtime
     assert request.headers["X-Other"] == "z"
+    assert request.headers["Accept"] == "application/json"
+
+
+async def test_bearer_get_keeps_the_callers_accept(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a caller's own Accept header, in any case, is sent as it is."""
+    provider.reply_json("GET", "/user", {})
+
+    await bearer_get_json(
+        provider.url("/user"),
+        "token",
+        session=session,
+        headers={"accept": "application/vnd.example+json"},
+    )
+
+    request = provider.requests_to("/user")[-1]
+    assert request.headers.getall("Accept") == ["application/vnd.example+json"]  # ty: ignore[missing-attribute]  # a CIMultiDictProxy at runtime
+
+
+async def test_signed_userinfo_is_refused_by_name(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test a userinfo response signed as a JWT says it is not supported."""
+    idp.reply(
+        "GET",
+        "/userinfo",
+        Reply(body=b"eyJ.eyJ.sig", headers={"Content-Type": "application/jwt"}),
+    )
+
+    with pytest.raises(OidcError, match="signed JWT"):
+        await rp.userinfo("at", subject=SUBJECT)
 
 
 async def test_bearer_get_refuses_plain_http(
@@ -296,7 +341,8 @@ async def test_userinfo_access_token_rejected(
     ("reply", "outcome"),
     [
         pytest.param(Reply(status=200), True, id="200"),
-        pytest.param(Reply(status=204), True, id="204"),
+        # RFC 7009 section 2.2 answers with a 200.
+        pytest.param(Reply(status=204), OidcRevocationError, id="204"),
         pytest.param(Reply(drop=True), OidcTransientError, id="connection-error"),
         pytest.param(Reply(status=429), OidcTransientError, id="429"),
         pytest.param(Reply(status=503), OidcTransientError, id="503"),
@@ -366,7 +412,7 @@ async def test_revoke_hint_and_auth(
     ("discovery", "error"),
     [
         pytest.param(
-            {"token_endpoint_auth_methods_supported": ["private_key_jwt"]},
+            {"revocation_endpoint_auth_methods_supported": ["private_key_jwt"]},
             OidcTokenError,
             id="no-auth-method",
         ),
@@ -462,8 +508,10 @@ async def test_bearer_get_sends_every_visible_ascii_character(
     ("revocation_methods", "basic"),
     [
         pytest.param(["client_secret_basic"], True, id="revocation-list-basic"),
-        pytest.param(None, False, id="absent-falls-back-to-token-list"),
-        pytest.param([], False, id="empty-falls-back-to-token-list"),
+        pytest.param(["client_secret_post"], False, id="revocation-list-post"),
+        # RFC 8414 section 2: absent, the methods default to client_secret_basic.
+        pytest.param(None, True, id="absent-is-basic"),
+        pytest.param([], True, id="empty-is-basic"),
     ],
 )
 async def test_revocation_authenticates_by_its_own_list(
@@ -473,7 +521,7 @@ async def test_revocation_authenticates_by_its_own_list(
     *,
     basic: bool,
 ) -> None:
-    """Test revocation chooses from its own methods, else from the token endpoint's."""
+    """Test revocation chooses from its own methods, not the token endpoint's."""
     discovery: dict[str, Any] = {
         "revocation_endpoint": provider.url("/revoke"),
         "token_endpoint_auth_methods_supported": ["client_secret_post"],

@@ -159,7 +159,10 @@ def test_discovery_url_default(
             id="discovery-url-fragment",
         ),
         pytest.param({"scopes": ("email",)}, "openid", id="scopes-without-openid"),
-        pytest.param({"scopes": "openid"}, "openid", id="scopes-a-string"),
+        pytest.param({"scopes": "openid"}, "not a string", id="scopes-a-string"),
+        pytest.param({"scopes": ("openid email",)}, "scope tokens", id="scope-space"),
+        pytest.param({"scopes": ("openid", "")}, "scopes", id="scope-empty"),
+        pytest.param({"scopes": ("openid", 1)}, "scopes", id="scope-number"),
         pytest.param({"issuer_aliases": ("",)}, "issuer_aliases", id="alias-empty"),
         pytest.param({"issuer_aliases": (1,)}, "issuer_aliases", id="alias-number"),
         pytest.param(
@@ -282,22 +285,143 @@ async def test_authorization_url_keeps_the_endpoint_query(
     ]
 
 
-async def test_authorization_url_fetches_metadata_first(
-    session: ClientSession, provider: FakeProvider
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"code_verifier": "short"},
+        {"state": ""},
+        {"nonce": ""},
+        {"max_age": -1},
+        {"extra_params": {"nonce": "x"}},
+    ],
+    ids=["verifier", "state", "nonce", "max-age", "extra-params"],
+)
+async def test_authorization_url_checks_arguments_first(
+    session: ClientSession, provider: FakeProvider, kwargs: dict[str, Any]
 ) -> None:
-    """Test a bad verifier on an unreachable provider is the discovery error."""
+    """Test a bad argument is refused before the provider is asked for anything."""
     provider.reply("GET", DISCOVERY_PATH, Reply(status=503))
     client = make_rp(session, provider)
+    arguments: dict[str, Any] = {
+        "redirect_uri": REDIRECT_URI,
+        "state": "s",
+        "nonce": "n",
+        "code_verifier": CODE_VERIFIER,
+    } | kwargs
 
-    with pytest.raises(OidcTransientError):
-        await client.authorization_url(
-            redirect_uri=REDIRECT_URI, state="s", nonce="n", code_verifier="short"
+    with pytest.raises(OidcConfigurationError):
+        await client.authorization_url(**arguments)
+
+    assert not provider.requests
+
+
+async def test_authorization_url_max_age_and_extra_params(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test max_age and the application's parameters come after ours."""
+    del idp
+    url = await rp.authorization_url(
+        redirect_uri=REDIRECT_URI,
+        state="s",
+        nonce="n",
+        code_verifier=CODE_VERIFIER,
+        max_age=0,
+        extra_params={"prompt": "login", "login_hint": "a@example.com"},
+    )
+
+    assert _query(url)[-3:] == [
+        ("max_age", "0"),
+        ("prompt", "login"),
+        ("login_hint", "a@example.com"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "state",
+        "nonce",
+        "scope",
+        "code_challenge",
+        "code_challenge_method",
+        "client_id",
+        "redirect_uri",
+        "response_type",
+        # Reserved even when this URL does not set it.
+        "max_age",
+        "response_mode",
+        "request",
+        "request_uri",
+    ],
+)
+async def test_extra_params_cannot_replace_ours(
+    rp: RelyingParty, idp: FakeProvider, name: str
+) -> None:
+    """Test an extra parameter that would replace one of ours is refused."""
+    del idp
+    with pytest.raises(OidcConfigurationError, match=f"must not set {name}"):
+        await rp.authorization_url(
+            redirect_uri=REDIRECT_URI,
+            state="s",
+            nonce="n",
+            code_verifier=CODE_VERIFIER,
+            extra_params={name: "x"},
+        )
+
+
+async def test_extra_params_cannot_replace_max_age(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test max_age set here is not replaced by an extra parameter."""
+    del idp
+    with pytest.raises(OidcConfigurationError, match="max_age"):
+        await rp.authorization_url(
+            redirect_uri=REDIRECT_URI,
+            state="s",
+            nonce="n",
+            code_verifier=CODE_VERIFIER,
+            max_age=60,
+            extra_params={"max_age": "999999"},
+        )
+
+
+@pytest.mark.parametrize("max_age", [-1, False, 1.0, "60"])
+async def test_authorization_url_refuses_a_bad_max_age(
+    rp: RelyingParty, idp: FakeProvider, max_age: Any
+) -> None:
+    """Test a max_age that is not a whole number of seconds is refused."""
+    del idp
+    with pytest.raises(OidcConfigurationError, match="max_age"):
+        await rp.authorization_url(
+            redirect_uri=REDIRECT_URI,
+            state="s",
+            nonce="n",
+            code_verifier=CODE_VERIFIER,
+            max_age=max_age,
+        )
+
+
+@pytest.mark.parametrize(
+    ("state", "nonce", "name"),
+    [("", "n", "state"), ("s", "", "nonce")],
+)
+async def test_authorization_url_refuses_empty_state_and_nonce(
+    rp: RelyingParty, idp: FakeProvider, state: str, nonce: str, name: str
+) -> None:
+    """Test an empty state or nonce, which would check nothing, is refused."""
+    del idp
+    with pytest.raises(OidcConfigurationError, match=name):
+        await rp.authorization_url(
+            redirect_uri=REDIRECT_URI,
+            state=state,
+            nonce=nonce,
+            code_verifier=CODE_VERIFIER,
         )
 
 
 async def test_authorization_url_refuses_a_bad_verifier(rp: RelyingParty) -> None:
-    """Test a verifier outside 43 to 128 characters is a ValueError."""
-    with pytest.raises(ValueError, match="43"):
+    """Test a verifier outside 43 to 128 characters is a configuration error."""
+    with pytest.raises(OidcConfigurationError, match="43"):
         await rp.authorization_url(
             redirect_uri=REDIRECT_URI, state="s", nonce="n", code_verifier="short"
         )

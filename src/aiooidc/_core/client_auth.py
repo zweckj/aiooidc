@@ -17,12 +17,15 @@ class ClientAuthMethod(StrEnum):
 
 def require_client_auth_method(value: object) -> ClientAuthMethod:
     """Return a configured authentication method, refusing any other value."""
+    error = OidcConfigurationError(
+        f"token_endpoint_auth_method must be one of: {', '.join(ClientAuthMethod)}"
+    )
+    if not isinstance(value, str):
+        raise error
     try:
         return ClientAuthMethod(value)
     except ValueError:
-        raise OidcConfigurationError(
-            f"token_endpoint_auth_method must be one of: {', '.join(ClientAuthMethod)}"
-        ) from None
+        raise error from None
 
 
 def select_client_auth_method(

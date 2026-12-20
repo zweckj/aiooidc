@@ -15,6 +15,7 @@ uv run pytest tests/test_x.py::test_name
 uv run ruff check .
 uv run ruff format .
 uv run ty check          # covers src and tests; warnings fail
+uv run mypy              # strict, src only: applications may check with mypy
 ```
 
 ## Layout
@@ -42,10 +43,11 @@ uv run ty check          # covers src and tests; warnings fail
   given, never follows a redirect and never reads a response without a size cap.
 - No blocking call in async code.
 - Fixed sets of string values are `StrEnum`s, not bare strings or `Literal` types.
-- Avoid `isinstance` where something better exists: separate `except` clauses for exceptions,
-  attributes the object already has (`PyJWK.key_type`, the JWK's `crv`) instead of checking
-  library classes, enum conversion for configured values, and `match` with mapping and class
-  patterns for the shape of untrusted JSON. Untrusted input is still type-checked at runtime.
+- Use `isinstance` where it is the clearest check, such as the type of one value. Prefer
+  something else where it reads better: separate `except` clauses for exceptions, attributes
+  the object already has (`PyJWK.key_type`, the JWK's `crv`) instead of checking library
+  classes, enum conversion for configured values, and `match` with mapping and class
+  patterns for the shape of a JSON object. Untrusted input is always type-checked at runtime.
 - Which condition raises which error class is public API: changing it is a breaking change.
 - Coverage stays at 100% branch. A `# pragma: no cover`, `# ty: ignore[rule]` or `# noqa` needs a
   reason on the same line.

@@ -29,6 +29,8 @@ class IdTokenErrorReason(StrEnum):
     AT_HASH_MISMATCH = "at_hash_mismatch"
     SUBJECT_CHANGED = "subject_changed"
     USERINFO_SUBJECT_MISMATCH = "userinfo_subject_mismatch"
+    CHANGED_ON_REFRESH = "changed_on_refresh"
+    AUTH_TIME_TOO_OLD = "auth_time_too_old"
 
 
 class OidcError(Exception):
@@ -52,7 +54,25 @@ class OidcDiscoveryError(OidcError):
 
 
 class OidcAuthorizationResponseError(OidcError):
-    """Raised when the authorization response fails the issuer check of RFC 9207."""
+    """Raised when the authorization response is refused before the code is used.
+
+    Its state differs, it names another issuer (RFC 9207), it has no code, or
+    the provider sent an error. ``error`` and ``error_description`` are the
+    parameters of that name of an error response; ``error_description`` is
+    provider text: untrusted, for logs only.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        error: str | None = None,
+        error_description: str | None = None,
+    ) -> None:
+        """Initialize the error."""
+        super().__init__(message)
+        self.error = error
+        self.error_description = error_description
 
 
 class OidcTokenError(OidcError):
@@ -79,11 +99,22 @@ class OidcTokenError(OidcError):
 
 
 class OidcInvalidGrantError(OidcTokenError):
-    """Raised when the identity provider revoked a grant for good."""
+    """Raised for the error invalid_grant: the grant is gone for good."""
 
 
 class OidcAccessTokenRejectedError(OidcError):
-    """Raised when a request with a bearer token gets status 401 or 403."""
+    """Raised when a request with a bearer token gets status 401 or 403.
+
+    ``status`` tells them apart. By RFC 6750 section 3.1, a 401 typically
+    means the token is invalid or expired, which a refresh may cure, and a
+    403 that it lacks the scope, which needs another authorization; the status
+    alone does not prove which.
+    """
+
+    def __init__(self, message: str, *, status: int | None = None) -> None:
+        """Initialize the error."""
+        super().__init__(message)
+        self.status = status
 
 
 class OidcRevocationError(OidcError):

@@ -35,6 +35,7 @@ def test_parsed() -> None:
             token_endpoint_auth_methods_supported=["client_secret_post"],
             revocation_endpoint_auth_methods_supported=["client_secret_basic"],
             scopes_supported=["openid", "email"],
+            response_types_supported=["code"],
             code_challenge_methods_supported=["plain", "S256"],
             authorization_response_iss_parameter_supported=True,
             end_session_endpoint="http://not-checked.example.com",
@@ -51,9 +52,10 @@ def test_parsed() -> None:
         id_token_signing_alg_values_supported=("RS256",),
         token_endpoint_auth_methods_supported=("client_secret_post",),
         revocation_endpoint_auth_methods_supported=("client_secret_basic",),
-        scopes_supported=("openid", "email"),
         code_challenge_methods_supported=("plain", "S256"),
         authorization_response_iss_parameter_supported=True,
+        scopes_supported=("openid", "email"),
+        response_types_supported=("code",),
     )
 
 
@@ -73,9 +75,15 @@ def test_minimal() -> None:
     assert metadata.id_token_signing_alg_values_supported == ()
     assert metadata.token_endpoint_auth_methods_supported == ()
     assert metadata.revocation_endpoint_auth_methods_supported == ()
-    assert metadata.scopes_supported == ()
     assert metadata.code_challenge_methods_supported == ()
     assert metadata.authorization_response_iss_parameter_supported is False
+
+
+@pytest.mark.parametrize("value", [None, "openid", ["openid", 1], {"a": "b"}])
+@pytest.mark.parametrize("name", ["scopes_supported", "response_types_supported"])
+def test_informational_members_never_fail_discovery(name: str, value: Any) -> None:
+    """Test an unreadable informational member is read as an empty tuple."""
+    assert getattr(_parse(_document(**{name: value})), name) == ()
 
 
 @pytest.mark.parametrize("document", [[], "x", None, 1, True])
@@ -123,7 +131,6 @@ def test_document_must_be_an_object(document: Any) -> None:
                 "id_token_signing_alg_values_supported",
                 "token_endpoint_auth_methods_supported",
                 "revocation_endpoint_auth_methods_supported",
-                "scopes_supported",
                 "code_challenge_methods_supported",
             )
             for override in (
@@ -166,7 +173,6 @@ def test_optional_endpoint_null_is_absent(name: str) -> None:
         "id_token_signing_alg_values_supported",
         "token_endpoint_auth_methods_supported",
         "revocation_endpoint_auth_methods_supported",
-        "scopes_supported",
     ],
 )
 def test_empty_arrays_pass(name: str) -> None:

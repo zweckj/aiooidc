@@ -10,6 +10,7 @@ from aiooidc.rp import (
     ClientAuthMethod,
     OidcInvalidGrantError,
     OidcTokenError,
+    OidcTokenResponse,
     OidcTransientError,
     Policy,
     RelyingParty,
@@ -63,7 +64,8 @@ async def test_token_endpoint_does_not_follow_redirects(
     ("body", "error"),
     [
         pytest.param({"error": "invalid_grant"}, OidcInvalidGrantError, id="grant"),
-        pytest.param({}, OidcInvalidGrantError, id="no-error-code"),
+        # A proxy's refusal without an OAuth error says nothing about the grant.
+        pytest.param({}, OidcTokenError, id="no-error-code"),
         # An expired client secret must not sign everybody out.
         pytest.param({"error": "invalid_client"}, OidcTokenError, id="client"),
     ],
@@ -186,7 +188,9 @@ async def test_exchange_code_sends_the_grant(
         code="the-code", redirect_uri=REDIRECT_URI, code_verifier="v" * 43
     )
 
-    assert tokens == TokenResponse(access_token="at", id_token="id", refresh_token="rt")
+    assert tokens == OidcTokenResponse(
+        access_token="at", id_token="id", refresh_token="rt", expires_in=3600
+    )
     request = idp.requests_to("/token")[-1]
     assert request.form == {
         "grant_type": "authorization_code",

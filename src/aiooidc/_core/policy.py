@@ -1,8 +1,9 @@
 """The tunables of the relying party, and the fixed protocol constants."""
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
+import re
 from types import MappingProxyType
 from typing import Final
 
@@ -59,21 +60,44 @@ ALGORITHM_KEY_TYPES: Final[Mapping[SigningAlgorithm, KeyType]] = MappingProxyTyp
 
 
 class Curve(StrEnum):
-    """A JWK curve ("crv") that an EC signing algorithm signs on."""
+    """A JWK curve ("crv") that an EC or EdDSA signing algorithm signs on."""
 
     P256 = "P-256"
     P384 = "P-384"
     P521 = "P-521"
+    ED25519 = "Ed25519"
 
 
-# RFC 7518 section 3.4: each EC algorithm signs on one curve.
+# RFC 7518 section 3.4: each EC algorithm signs on one curve. EdDSA is held to
+# Ed25519, whose at_hash uses SHA-512 (OpenID Connect Token Hash Algorithm
+# Implementer's Guide); Ed448 would need SHAKE256, which is not supported.
 ALGORITHM_CURVES: Final[Mapping[SigningAlgorithm, Curve]] = MappingProxyType(
     {
         SigningAlgorithm.ES256: Curve.P256,
         SigningAlgorithm.ES384: Curve.P384,
         SigningAlgorithm.ES512: Curve.P521,
+        SigningAlgorithm.EDDSA: Curve.ED25519,
     }
 )
+
+# The hash of at_hash: the one of the signing algorithm.
+ALGORITHM_HASHES: Final[Mapping[SigningAlgorithm, str]] = MappingProxyType(
+    {
+        SigningAlgorithm.RS256: "sha256",
+        SigningAlgorithm.RS384: "sha384",
+        SigningAlgorithm.RS512: "sha512",
+        SigningAlgorithm.PS256: "sha256",
+        SigningAlgorithm.PS384: "sha384",
+        SigningAlgorithm.PS512: "sha512",
+        SigningAlgorithm.ES256: "sha256",
+        SigningAlgorithm.ES384: "sha384",
+        SigningAlgorithm.ES512: "sha512",
+        SigningAlgorithm.EDDSA: "sha512",
+    }
+)
+
+# RFC 6749 section 3.3: a scope token is printable ASCII but space, " and \.
+_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
 
 # Mandatory to implement per OpenID Connect Core, assumed when discovery is silent.
 DEFAULT_ID_TOKEN_ALGORITHM: Final = SigningAlgorithm.RS256
@@ -88,13 +112,39 @@ _BOUNDS: Final[Mapping[str, tuple[float, float]]] = MappingProxyType(
         "max_response_bytes": (1024, 8 * _MIB),
         "discovery_ttl": (60, 86400),
         "jwks_ttl": (60, 86400),
-        "jwks_refetch_cooldown": (1, 3600),
+        "refetch_cooldown": (1, 3600),
+        "max_stale": (0, 7 * 86400),
     }
 )
 
 
+def require_strings(values: Collection[str], name: str) -> tuple[str, ...]:
+    """Return an argument of non-empty strings, such as the issuer aliases."""
+    # A bare string would make every one of its characters an entry.
+    if isinstance(values, str | bytes):
+        raise OidcConfigurationError(
+            f"{name} must be a collection of strings, not a string"
+        )
+    entries = tuple(values)
+    if not all(isinstance(entry, str) and entry for entry in entries):
+        raise OidcConfigurationError(f"{name} must be non-empty strings")
+    return entries
+
+
+def require_scopes(values: Collection[str]) -> tuple[str, ...]:
+    """Return the scopes argument: scope tokens, in the order given."""
+    scopes = require_strings(values, "scopes")
+    if not all(_SCOPE_TOKEN.fullmatch(scope) for scope in scopes):
+        raise OidcConfigurationError(
+            "scopes must be scope tokens, without spaces, quotes or backslashes"
+        )
+    return scopes
+
+
 def _signing_algorithm(name: object) -> SigningAlgorithm | None:
     """Return the member of an algorithm name, or None for any other value."""
+    if not isinstance(name, str):
+        return None
     try:
         return SigningAlgorithm(name)
     except ValueError:
@@ -103,16 +153,10 @@ def _signing_algorithm(name: object) -> SigningAlgorithm | None:
 
 def _is_number(value: object, *, integer: bool) -> bool:
     """Return if a value is an int, or unless integer is set a float."""
-    match value:
-        # bool is an int subclass, but True is not a number of seconds.
-        case bool():
-            return False
-        case int():
-            return True
-        case float():
-            return not integer
-        case _:
-            return False
+    # bool is an int subclass, but True is not a number of seconds.
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, int) or (not integer and isinstance(value, float))
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -138,8 +182,14 @@ class Policy:
     discovery_ttl: float = 3600
     # How long the key set is cached, 60 to 86400 seconds.
     jwks_ttl: float = 3600
-    # Least time between two refetches for an unknown key id, 1 to 3600 seconds.
-    jwks_refetch_cooldown: float = 60
+    # Least time between two refetches for an unknown key id, and between two
+    # attempts to refresh a cache the provider failed to answer, 1 to 3600
+    # seconds.
+    refetch_cooldown: float = 60
+    # How long past its TTL the discovery document or key set is still used
+    # while the provider fails with a transient error, 0 to 604800 seconds; 0
+    # never uses an expired one.
+    max_stale: float = 86400
     # Only widens the scheme to http; the other URL rules stay.
     allow_insecure_transport: bool = False
 

@@ -42,6 +42,8 @@ VALUES: dict[type[StrEnum], list[str]] = {
         "at_hash_mismatch",
         "subject_changed",
         "userinfo_subject_mismatch",
+        "changed_on_refresh",
+        "auth_time_too_old",
     ],
     SigningAlgorithm: list(tokens.ALGORITHMS),
     TokenTypeHint: ["refresh_token", "access_token"],

@@ -118,7 +118,7 @@ async def test_oauth2_exchange_auth_methods(
         pytest.param(
             400, {"error": "invalid_client"}, OidcTokenError, id="invalid-client"
         ),
-        pytest.param(401, {}, OidcInvalidGrantError, id="rejected-without-code"),
+        pytest.param(401, {}, OidcTokenError, id="rejected-without-code"),
         pytest.param(
             200, {"access_token": "at", "token_type": "mac"}, OidcTokenError, id="mac"
         ),
@@ -229,11 +229,42 @@ def test_oauth2_authorization_url_order(session: ClientSession) -> None:
     assert parse_qsl(urlsplit(with_scope).query)[-1] == ("scope", "a b")
 
 
+def test_oauth2_authorization_url_extra_params(session: ClientSession) -> None:
+    """Test extra parameters come last and cannot replace ours."""
+    client = _oauth2_client(session, scopes=("a",))
+
+    url = client.authorization_url(
+        redirect_uri=REDIRECT_URI,
+        state="s",
+        code_verifier=CODE_VERIFIER,
+        extra_params={"prompt": "consent"},
+    )
+
+    assert parse_qsl(urlsplit(url).query)[-1] == ("prompt", "consent")
+    for name in ("scope", "response_mode", "request_uri"):
+        with pytest.raises(OidcConfigurationError, match=f"must not set {name}"):
+            client.authorization_url(
+                redirect_uri=REDIRECT_URI,
+                state="s",
+                code_verifier=CODE_VERIFIER,
+                extra_params={name: "x"},
+            )
+
+
+@pytest.mark.parametrize(
+    "scopes", ["read write", ("read write",), ("",)], ids=["string", "space", "empty"]
+)
+def test_oauth2_scopes_are_scope_tokens(session: ClientSession, scopes: Any) -> None:
+    """Test a bare string or a scope with a space is refused, not split."""
+    with pytest.raises(OidcConfigurationError, match="scopes"):
+        _oauth2_client(session, scopes=scopes)
+
+
 def test_oauth2_authorization_url_refuses_a_bad_verifier(
     session: ClientSession,
 ) -> None:
-    """Test a verifier outside 43 to 128 characters is a ValueError."""
-    with pytest.raises(ValueError, match="43"):
+    """Test a verifier outside 43 to 128 characters is a configuration error."""
+    with pytest.raises(OidcConfigurationError, match="43"):
         _oauth2_client(session).authorization_url(
             redirect_uri=REDIRECT_URI, state="s", code_verifier="v" * 129
         )

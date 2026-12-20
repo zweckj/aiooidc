@@ -1,20 +1,20 @@
 """A plain OAuth 2.0 client for providers without OpenID Connect."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 from aiohttp import ClientSession
 
+from aiooidc._core.authorization import (
+    authorization_code_grant,
+    build_authorization_url,
+    pkce_parameters,
+)
 from aiooidc._core.client_auth import (
     ClientAuthMethod,
     client_auth,
     require_client_auth_method,
 )
-from aiooidc._core.pkce import (
-    authorization_code_grant,
-    build_authorization_url,
-    pkce_parameters,
-)
-from aiooidc._core.policy import DEFAULT_POLICY, Policy
+from aiooidc._core.policy import DEFAULT_POLICY, Policy, require_scopes
 from aiooidc._core.tokens import TokenResponse
 from aiooidc._core.urls import require_url
 from aiooidc.rp._http import post_token_request
@@ -58,7 +58,7 @@ class OAuth2Client(SessionOwner):
         super().__init__(session)
         self._client_id = client_id
         self._client_secret = client_secret
-        self._scopes = tuple(scopes)
+        self._scopes = require_scopes(scopes)
         self._policy = policy
 
     @property
@@ -92,9 +92,18 @@ class OAuth2Client(SessionOwner):
         return self._policy
 
     def authorization_url(
-        self, *, redirect_uri: str, state: str, code_verifier: str
+        self,
+        *,
+        redirect_uri: str,
+        state: str,
+        code_verifier: str,
+        extra_params: Mapping[str, str] | None = None,
     ) -> str:
-        """Return the URL to send the user to, with PKCE S256."""
+        """Return the URL to send the user to, with PKCE S256.
+
+        ``extra_params`` are other parameters, such as prompt; one that
+        clashes with a parameter set here is refused.
+        """
         extra = pkce_parameters(code_verifier)
         if self._scopes:
             extra["scope"] = " ".join(self._scopes)
@@ -104,6 +113,7 @@ class OAuth2Client(SessionOwner):
             redirect_uri=redirect_uri,
             state=state,
             extra=extra,
+            extra_params=extra_params,
         )
 
     async def exchange_code(
@@ -111,7 +121,8 @@ class OAuth2Client(SessionOwner):
     ) -> TokenResponse:
         """Exchange an authorization code for tokens.
 
-        A bad code verifier is a ValueError, raised before anything is sent.
+        A bad code verifier is an OidcConfigurationError, raised before
+        anything is sent.
         """
         form, headers = client_auth(
             authorization_code_grant(
