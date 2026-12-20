@@ -1,10 +1,7 @@
 """The tunables of the relying party, and the fixed protocol constants."""
 
-from collections.abc import Collection, Mapping
 from dataclasses import dataclass, field
 from enum import StrEnum
-import re
-from types import MappingProxyType
 from typing import Final
 
 from aiooidc._core.errors import OidcConfigurationError
@@ -42,23 +39,6 @@ class KeyType(StrEnum):
     OKP = "OKP"
 
 
-# Each algorithm maps to the key type it verifies with.
-ALGORITHM_KEY_TYPES: Final[Mapping[SigningAlgorithm, KeyType]] = MappingProxyType(
-    {
-        SigningAlgorithm.RS256: KeyType.RSA,
-        SigningAlgorithm.RS384: KeyType.RSA,
-        SigningAlgorithm.RS512: KeyType.RSA,
-        SigningAlgorithm.PS256: KeyType.RSA,
-        SigningAlgorithm.PS384: KeyType.RSA,
-        SigningAlgorithm.PS512: KeyType.RSA,
-        SigningAlgorithm.ES256: KeyType.EC,
-        SigningAlgorithm.ES384: KeyType.EC,
-        SigningAlgorithm.ES512: KeyType.EC,
-        SigningAlgorithm.EDDSA: KeyType.OKP,
-    }
-)
-
-
 class Curve(StrEnum):
     """A JWK curve ("crv") that an EC or EdDSA signing algorithm signs on."""
 
@@ -68,77 +48,37 @@ class Curve(StrEnum):
     ED25519 = "Ed25519"
 
 
-# RFC 7518 section 3.4: each EC algorithm signs on one curve. EdDSA is held to
-# Ed25519, whose at_hash uses SHA-512 (OpenID Connect Token Hash Algorithm
+@dataclass(frozen=True, slots=True)
+class AlgorithmSpec:
+    """What a signing algorithm asks of its key, and the hash of its at_hash."""
+
+    key_type: KeyType
+    # hashlib's name of the algorithm's hash, which at_hash also uses.
+    hash_name: str
+    # The one curve the key has to be on, for EC and EdDSA.
+    curve: Curve | None = None
+
+
+# RFC 7518 section 3, OpenID Connect Core 3.1.3.6 for the hashes. EdDSA is held
+# to Ed25519, whose at_hash uses SHA-512 (OpenID Connect Token Hash Algorithm
 # Implementer's Guide); Ed448 would need SHAKE256, which is not supported.
-ALGORITHM_CURVES: Final[Mapping[SigningAlgorithm, Curve]] = MappingProxyType(
-    {
-        SigningAlgorithm.ES256: Curve.P256,
-        SigningAlgorithm.ES384: Curve.P384,
-        SigningAlgorithm.ES512: Curve.P521,
-        SigningAlgorithm.EDDSA: Curve.ED25519,
-    }
-)
-
-# The hash of at_hash: the one of the signing algorithm.
-ALGORITHM_HASHES: Final[Mapping[SigningAlgorithm, str]] = MappingProxyType(
-    {
-        SigningAlgorithm.RS256: "sha256",
-        SigningAlgorithm.RS384: "sha384",
-        SigningAlgorithm.RS512: "sha512",
-        SigningAlgorithm.PS256: "sha256",
-        SigningAlgorithm.PS384: "sha384",
-        SigningAlgorithm.PS512: "sha512",
-        SigningAlgorithm.ES256: "sha256",
-        SigningAlgorithm.ES384: "sha384",
-        SigningAlgorithm.ES512: "sha512",
-        SigningAlgorithm.EDDSA: "sha512",
-    }
-)
-
-# RFC 6749 section 3.3: a scope token is printable ASCII but space, " and \.
-_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
+ALGORITHMS: Final[dict[SigningAlgorithm, AlgorithmSpec]] = {
+    SigningAlgorithm.RS256: AlgorithmSpec(KeyType.RSA, "sha256"),
+    SigningAlgorithm.RS384: AlgorithmSpec(KeyType.RSA, "sha384"),
+    SigningAlgorithm.RS512: AlgorithmSpec(KeyType.RSA, "sha512"),
+    SigningAlgorithm.PS256: AlgorithmSpec(KeyType.RSA, "sha256"),
+    SigningAlgorithm.PS384: AlgorithmSpec(KeyType.RSA, "sha384"),
+    SigningAlgorithm.PS512: AlgorithmSpec(KeyType.RSA, "sha512"),
+    SigningAlgorithm.ES256: AlgorithmSpec(KeyType.EC, "sha256", Curve.P256),
+    SigningAlgorithm.ES384: AlgorithmSpec(KeyType.EC, "sha384", Curve.P384),
+    SigningAlgorithm.ES512: AlgorithmSpec(KeyType.EC, "sha512", Curve.P521),
+    SigningAlgorithm.EDDSA: AlgorithmSpec(KeyType.OKP, "sha512", Curve.ED25519),
+}
 
 # Mandatory to implement per OpenID Connect Core, assumed when discovery is silent.
 DEFAULT_ID_TOKEN_ALGORITHM: Final = SigningAlgorithm.RS256
 
 _MIB = 1024 * 1024
-
-# Inclusive bounds of the numeric fields.
-_BOUNDS: Final[Mapping[str, tuple[float, float]]] = MappingProxyType(
-    {
-        "leeway": (0, 300),
-        "http_timeout": (1, 120),
-        "max_response_bytes": (1024, 8 * _MIB),
-        "discovery_ttl": (60, 86400),
-        "jwks_ttl": (60, 86400),
-        "refetch_cooldown": (1, 3600),
-        "max_stale": (0, 7 * 86400),
-    }
-)
-
-
-def require_strings(values: Collection[str], name: str) -> tuple[str, ...]:
-    """Return an argument of non-empty strings, such as the issuer aliases."""
-    # A bare string would make every one of its characters an entry.
-    if isinstance(values, str | bytes):
-        raise OidcConfigurationError(
-            f"{name} must be a collection of strings, not a string"
-        )
-    entries = tuple(values)
-    if not all(isinstance(entry, str) and entry for entry in entries):
-        raise OidcConfigurationError(f"{name} must be non-empty strings")
-    return entries
-
-
-def require_scopes(values: Collection[str]) -> tuple[str, ...]:
-    """Return the scopes argument: scope tokens, in the order given."""
-    scopes = require_strings(values, "scopes")
-    if not all(_SCOPE_TOKEN.fullmatch(scope) for scope in scopes):
-        raise OidcConfigurationError(
-            "scopes must be scope tokens, without spaces, quotes or backslashes"
-        )
-    return scopes
 
 
 def _signing_algorithm(name: object) -> SigningAlgorithm | None:
@@ -151,12 +91,19 @@ def _signing_algorithm(name: object) -> SigningAlgorithm | None:
         return None
 
 
-def _is_number(value: object, *, integer: bool) -> bool:
-    """Return if a value is an int, or unless integer is set a float."""
+def _require_range(
+    name: str, value: float, low: float, high: float, *, integer: bool = False
+) -> None:
+    """Refuse a numeric field of the wrong type or outside its inclusive bounds."""
     # bool is an int subclass, but True is not a number of seconds.
-    if isinstance(value, bool):
-        return False
-    return isinstance(value, int) or (not integer and isinstance(value, float))
+    if isinstance(value, bool) or not (
+        isinstance(value, int) or (not integer and isinstance(value, float))
+    ):
+        raise OidcConfigurationError(
+            f"{name} must be {'an integer' if integer else 'a number'}"
+        )
+    if not low <= value <= high:
+        raise OidcConfigurationError(f"{name} must be between {low} and {high}")
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -216,14 +163,15 @@ class Policy:
             frozenset(SigningAlgorithm(name) for name in names),
         )
 
-        for name, (low, high) in _BOUNDS.items():
-            value = getattr(self, name)
-            integer = name == "max_response_bytes"
-            if not _is_number(value, integer=integer):
-                kind = "an integer" if integer else "a number"
-                raise OidcConfigurationError(f"{name} must be {kind}")
-            if not low <= value <= high:
-                raise OidcConfigurationError(f"{name} must be between {low} and {high}")
+        _require_range("leeway", self.leeway, 0, 300)
+        _require_range("http_timeout", self.http_timeout, 1, 120)
+        _require_range(
+            "max_response_bytes", self.max_response_bytes, 1024, 8 * _MIB, integer=True
+        )
+        _require_range("discovery_ttl", self.discovery_ttl, 60, 86400)
+        _require_range("jwks_ttl", self.jwks_ttl, 60, 86400)
+        _require_range("refetch_cooldown", self.refetch_cooldown, 1, 3600)
+        _require_range("max_stale", self.max_stale, 0, 7 * 86400)
 
         if not isinstance(self.allow_insecure_transport, bool):
             raise OidcConfigurationError("allow_insecure_transport must be a bool")

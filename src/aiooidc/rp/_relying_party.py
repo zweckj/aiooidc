@@ -15,6 +15,8 @@ from aiooidc._core.authorization import (
     require_extra_params,
     require_max_age,
     require_nonempty,
+    require_scopes,
+    require_strings,
     state_matches,
 )
 from aiooidc._core.client_auth import (
@@ -42,8 +44,6 @@ from aiooidc._core.policy import (
     DEFAULT_POLICY,
     DISCOVERY_PATH,
     Policy,
-    require_scopes,
-    require_strings,
 )
 from aiooidc._core.tokens import (
     GrantType,

@@ -3,11 +3,9 @@
 import pytest
 
 from aiooidc._core.responses import (
-    bearer_reads_body,
     classify_bearer_response,
     classify_json_document,
     classify_revocation_status,
-    json_document_reads_body,
 )
 from aiooidc.rp import (
     OidcAccessTokenRejectedError,
@@ -55,15 +53,6 @@ def test_json_document_rows(status: int, body: bytes, error: type[OidcError]) ->
 def test_json_document_decodes(body: bytes, value: object) -> None:
     """Test a 2xx body is decoded; its shape is checked by the caller."""
     assert classify_json_document(200, body, what="x", max_bytes=CAP) == value
-
-
-@pytest.mark.parametrize(
-    ("status", "reads"),
-    [(200, True), (204, False), (299, False), (300, False), (404, False), (500, False)],
-)
-def test_json_document_reads_body(status: int, *, reads: bool) -> None:
-    """Test the body is read only for a 200."""
-    assert json_document_reads_body(status) is reads
 
 
 BEARER_ROWS = [
@@ -120,15 +109,6 @@ def test_signed_userinfo_is_refused_by_name() -> None:
         )
 
     assert type(err.value) is OidcError
-
-
-@pytest.mark.parametrize(
-    ("status", "reads"),
-    [(200, True), (301, False), (399, False), (401, True), (503, True)],
-)
-def test_bearer_reads_body(status: int, *, reads: bool) -> None:
-    """Test the body is read for every status but a redirect."""
-    assert bearer_reads_body(status) is reads
 
 
 def test_bearer_label() -> None:
