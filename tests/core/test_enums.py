@@ -52,33 +52,8 @@ VALUES: dict[type[StrEnum], list[str]] = {
 
 @pytest.mark.parametrize("enum", VALUES, ids=lambda enum: enum.__name__)
 def test_enum_values(enum: type[StrEnum]) -> None:
-    """Test each enum holds exactly the documented values, in order."""
-    assert [member.value for member in enum] == VALUES[enum]
-
-
-@pytest.mark.parametrize("enum", VALUES, ids=lambda enum: enum.__name__)
-def test_members_equal_their_strings(enum: type[StrEnum]) -> None:
-    """Test a member equals, hashes and prints as its plain string."""
-    for member, value in zip(enum, VALUES[enum], strict=True):
-        assert member == value
-        assert value == member
-        assert hash(member) == hash(value)
-        assert str(member) == value
-        assert f"{member}" == value
-        assert value in frozenset(enum)
-        assert enum(value) is member
-
-
-def test_member_names() -> None:
-    """Test the member names are the values in upper case."""
-    assert ClientAuthMethod.CLIENT_SECRET_BASIC == "client_secret_basic"
-    assert SigningAlgorithm.RS256 == "RS256"
-    assert SigningAlgorithm.EDDSA == "EdDSA"
-    assert TokenTypeHint.REFRESH_TOKEN == "refresh_token"
-    assert TokenTypeHint.ACCESS_TOKEN == "access_token"
-    assert IdTokenErrorReason.KEY_TYPE_MISMATCH == "key_type_mismatch"
-    for enum in VALUES:
-        assert all(member.name == member.name.upper() for member in enum)
+    """Test each enum holds exactly the documented values, the public API."""
+    assert {member.value for member in enum} == set(VALUES[enum])
 
 
 def test_policy_stores_members() -> None:

@@ -5,7 +5,7 @@ authorization code grant.
 """
 
 import base64
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 import hashlib
 import hmac
 import re
@@ -19,6 +19,9 @@ from aiooidc._core.errors import (
 )
 from aiooidc._core.policy import PKCE_CHALLENGE_METHOD
 from aiooidc._core.tokens import GrantType
+
+# RFC 6749 section 3.3: a scope token is printable ASCII but space, " and \.
+_SCOPE_TOKEN = re.compile(r"[\x21\x23-\x5b\x5d-\x7e]+")
 
 # RFC 7636 section 4.1: 43 to 128 unreserved characters.
 _CODE_VERIFIER = re.compile(r"[A-Za-z0-9._~-]{43,128}")
@@ -193,3 +196,26 @@ def state_matches(received: str | None, expected: str) -> bool:
         received.encode("utf-8", "surrogatepass"),
         expected.encode("utf-8", "surrogatepass"),
     )
+
+
+def require_strings(values: Collection[str], name: str) -> tuple[str, ...]:
+    """Return an argument of non-empty strings, such as the issuer aliases."""
+    # A bare string would make every one of its characters an entry.
+    if isinstance(values, str | bytes):
+        raise OidcConfigurationError(
+            f"{name} must be a collection of strings, not a string"
+        )
+    entries = tuple(values)
+    if not all(isinstance(entry, str) and entry for entry in entries):
+        raise OidcConfigurationError(f"{name} must be non-empty strings")
+    return entries
+
+
+def require_scopes(values: Collection[str]) -> tuple[str, ...]:
+    """Return the scopes argument: scope tokens, in the order given."""
+    scopes = require_strings(values, "scopes")
+    if not all(_SCOPE_TOKEN.fullmatch(scope) for scope in scopes):
+        raise OidcConfigurationError(
+            "scopes must be scope tokens, without spaces, quotes or backslashes"
+        )
+    return scopes

@@ -1,6 +1,6 @@
 """Token endpoint responses."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from enum import StrEnum
 from http import HTTPStatus
 from typing import Any
@@ -80,11 +80,6 @@ def _expires_in(value: object) -> int | None:
     return None
 
 
-def _scope(value: object) -> tuple[str, ...] | None:
-    """Return the granted scopes of a space-separated scope member."""
-    return tuple(value.split()) if isinstance(value, str) else None
-
-
 def _invalid(problem: str, details: dict[str, Any]) -> OidcTokenError:
     """Return the error for a successful response that breaks a rule."""
     return OidcTokenError(f"Token endpoint response is invalid: {problem}", **details)
@@ -121,7 +116,10 @@ def _parse_token_response(body: Any, details: dict[str, Any]) -> TokenResponse:
         id_token=id_token,
         refresh_token=refresh_token,
         expires_in=_expires_in(body.get("expires_in")),
-        scope=_scope(body.get("scope")),
+        # Split on any whitespace: informational, so lenient.
+        scope=tuple(scope.split())
+        if isinstance(scope := body.get("scope"), str)
+        else None,
     )
 
 
@@ -186,10 +184,6 @@ def require_id_token(tokens: TokenResponse) -> OidcTokenResponse:
             "id_token is required",
             {"status": HTTPStatus.OK, "error": None, "error_description": None},
         )
-    return OidcTokenResponse(
-        access_token=tokens.access_token,
-        id_token=tokens.id_token,
-        refresh_token=tokens.refresh_token,
-        expires_in=tokens.expires_in,
-        scope=tokens.scope,
-    )
+    # Every field, so a field added to TokenResponse is carried along.
+    values = {item.name: getattr(tokens, item.name) for item in fields(tokens)}
+    return OidcTokenResponse(**values)

@@ -55,6 +55,13 @@ uv run mypy              # strict, src only: applications may check with mypy
 - GitHub Actions are pinned by commit hash, with the version as a comment.
 - The `lowest` CI job proves the dependency lower bounds; raise a bound only when that job
   needs it.
+- Abstract only when the abstraction is simpler than its callers. Extract a private helper
+  when it names a protocol concept, is reused, narrows a type or needs its own explanation.
+- Test observable behaviour, not choices of the implementation or of the standard library.
+- Add to the public API (a class, a property, an error, a reason code, a policy field) only
+  for a concrete consumer need.
+- The session mock contract (`docs/protocol-behavior.md`, rule 29) is a public guarantee:
+  use no other part of aiohttp's session or response API.
 
 ## Releasing
 

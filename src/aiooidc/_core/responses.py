@@ -1,8 +1,8 @@
 """Classify the response to a JSON document, bearer or revocation request.
 
-Each request shape decides some statuses before the body is read; the I/O layer
-asks ``*_reads_body`` and passes ``b""`` for a body it did not read. Timeouts and
-connection errors are handled by the I/O layer, not here.
+Pure, so the token endpoint's parsing in this package can share the status
+rules. The I/O layer passes ``b""`` for a body it did not read; timeouts and
+connection errors are handled there.
 """
 
 from http import HTTPStatus
@@ -28,11 +28,6 @@ def is_transient(status: int) -> bool:
     return status == HTTPStatus.TOO_MANY_REQUESTS or status >= 500
 
 
-def json_document_reads_body(status: int) -> bool:
-    """Return if the body of a discovery document or key set response is read."""
-    return status == HTTPStatus.OK
-
-
 def classify_json_document(
     status: int, body: bytes, *, what: str, max_bytes: int
 ) -> Any:
@@ -50,11 +45,6 @@ def classify_json_document(
         return decode_json(body)
     except ValueError as err:
         raise OidcDiscoveryError(f"The {what} is not valid JSON") from err
-
-
-def bearer_reads_body(status: int) -> bool:
-    """Return if the body of a bearer request's response is read."""
-    return not is_redirect(status)
 
 
 def classify_bearer_response(

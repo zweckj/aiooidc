@@ -16,9 +16,7 @@ from aiooidc._core.errors import (
 )
 from aiooidc._core.jwks import SigningKey
 from aiooidc._core.policy import (
-    ALGORITHM_CURVES,
-    ALGORITHM_HASHES,
-    ALGORITHM_KEY_TYPES,
+    ALGORITHMS,
     DEFAULT_ID_TOKEN_ALGORITHM,
     SigningAlgorithm,
 )
@@ -273,7 +271,9 @@ def compute_at_hash(access_token: str, algorithm: SigningAlgorithm) -> str:
     The token is hashed with the hash of the signing algorithm, and the
     left-most half of the digest is kept (OpenID Connect Core 3.1.3.6).
     """
-    digest = hashlib.new(ALGORITHM_HASHES[algorithm], access_token.encode()).digest()
+    digest = hashlib.new(
+        ALGORITHMS[algorithm].hash_name, access_token.encode()
+    ).digest()
     half = digest[: len(digest) // 2]
     return base64.urlsafe_b64encode(half).decode("ascii").rstrip("=")
 
@@ -299,7 +299,7 @@ def _check_key(key: SigningKey, algorithm: SigningAlgorithm) -> None:
     differ between versions.
     """
     # PyJWT would raise TypeError for a key of another type.
-    if key.jwk.key_type != ALGORITHM_KEY_TYPES[algorithm]:
+    if key.jwk.key_type != ALGORITHMS[algorithm].key_type:
         raise OidcIdTokenError(
             f"ID token signing key of type {key.jwk.key_type!r} does not fit"
             f" algorithm {algorithm.value!r}",
@@ -307,7 +307,7 @@ def _check_key(key: SigningKey, algorithm: SigningAlgorithm) -> None:
         )
     # Older PyJWT verifies with a key on any curve, newer raises InvalidKeyError.
     # PyJWT builds the key on the curve its "crv" names.
-    if (curve := ALGORITHM_CURVES.get(algorithm)) is not None and key.raw.get(
+    if (curve := ALGORITHMS[algorithm].curve) is not None and key.raw.get(
         "crv"
     ) != curve:
         raise OidcIdTokenError(
