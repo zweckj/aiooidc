@@ -25,6 +25,7 @@ from aiooidc.rp import (
 from tests.conftest import make_rp
 from tests.provider import DISCOVERY_PATH, FakeProvider, Reply, json_reply
 from tests.tokens import (
+    NONCE,
     SUBJECT,
     discovery_document,
     make_id_token,
@@ -414,9 +415,8 @@ async def test_a_compressed_bomb_costs_no_more_than_the_cap(
             "/jwks",
             lambda: client.verify_id_token(
                 make_id_token(provider.issuer),
-                nonce=None,
+                nonce=NONCE,
                 access_token=None,
-                expected_subject=None,
             ),
             OidcDiscoveryError,
         ),

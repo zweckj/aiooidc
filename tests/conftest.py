@@ -2,14 +2,13 @@
 
 from collections.abc import AsyncIterator, Iterator
 import ssl
-import time
 from typing import Any
 
-from aiohttp import ClientSession, TCPConnector
+from aiohttp import ClientSession, DummyCookieJar, TCPConnector
 import pytest
 import trustme
 
-from aiooidc.rp import RelyingParty, _relying_party, _session
+from aiooidc.rp import RelyingParty, _cache, _relying_party, _session
 from tests.provider import FakeProvider
 from tests.tokens import CLIENT_ID
 
@@ -25,10 +24,11 @@ def owned_sessions(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[ClientSessi
     real = _session.ClientSession
 
     def create(*args: Any, **kwargs: Any) -> ClientSession:
-        # A session with aiohttp's default settings.
+        # A session with aiohttp's default settings, but that keeps no cookies.
         assert not args
-        assert not kwargs
-        created = real()
+        assert kwargs.keys() == {"cookie_jar"}
+        assert type(kwargs["cookie_jar"]) is DummyCookieJar
+        created = real(**kwargs)
         sessions.append(created)
         return created
 
@@ -101,13 +101,18 @@ def rp(session: ClientSession, idp: FakeProvider) -> RelyingParty:
 
 
 class Clock:
-    """The time the caches see; PyJWT keeps its own, so tokens do not expire."""
+    """The monotonic time the caches see; the claims are checked on the real one."""
 
     def __init__(self) -> None:
-        """Start at the real time."""
-        self.now = time.time()
+        """Start at a fixed instant.
 
-    def time(self) -> float:
+        Not the machine's monotonic time: float sums such as start + 60 - start
+        round differently at different starts, which made the outcome of a
+        boundary depend on the machine's uptime.
+        """
+        self.now = 1_000_000.0
+
+    def monotonic(self) -> float:
         """Return the current time."""
         return self.now
 
@@ -121,4 +126,5 @@ def clock(monkeypatch: pytest.MonkeyPatch) -> Clock:
     """Replace the clock of the relying party's caches."""
     fake = Clock()
     monkeypatch.setattr(_relying_party, "time", fake)
+    monkeypatch.setattr(_cache, "time", fake)
     return fake

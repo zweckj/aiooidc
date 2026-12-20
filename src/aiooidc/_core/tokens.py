@@ -2,6 +2,7 @@
 
 from dataclasses import dataclass, field
 from enum import StrEnum
+from http import HTTPStatus
 from typing import Any
 
 from aiooidc._core.decoding import decode_json
@@ -29,29 +30,53 @@ class TokenTypeHint(StrEnum):
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class TokenResponse:
-    """A successful response from the token endpoint; the tokens stay out of repr."""
+    """A successful response from the token endpoint; the tokens stay out of repr.
+
+    ``expires_in`` is the lifetime of the access token in seconds, and
+    ``scope`` the scopes granted; each is None when the provider did not say,
+    and a provider that leaves out scope granted the scopes asked for (RFC
+    6749 section 5.1). Neither is used to decide anything here.
+    """
 
     access_token: str = field(repr=False)
     id_token: str | None = field(default=None, repr=False)
     refresh_token: str | None = field(default=None, repr=False)
-
-
-def _string(value: Any) -> str | None:
-    """Return a JSON value when it is a string, else None."""
-    match value:
-        case str():
-            return value
-        case _:
-            return None
+    expires_in: int | None = None
+    scope: tuple[str, ...] | None = None
 
 
 def _string_member(body: Any, name: str) -> str | None:
     """Return a member of a JSON object body when it is a string."""
-    match body:
-        case dict():
-            return _string(body.get(name))
-        case _:
-            return None
+    value = body.get(name) if isinstance(body, dict) else None
+    return value if isinstance(value, str) else None
+
+
+# Enough for any lifetime: 10**18 seconds is longer than the universe is old.
+_MAX_EXPIRES_IN_DIGITS = 18
+
+
+def _expires_in(value: object) -> int | None:
+    """Return the access token lifetime, or None when absent or unreadable.
+
+    Advisory only, so a quirk does not fail the response: some providers send
+    the number as a string of digits.
+    """
+    # Longer would be no lifetime, and int() refuses more than 4300 digits.
+    if (
+        isinstance(value, str)
+        and value.isdecimal()
+        and value.isascii()
+        and len(value) <= _MAX_EXPIRES_IN_DIGITS
+    ):
+        return int(value)
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _scope(value: object) -> tuple[str, ...] | None:
+    """Return the granted scopes of a space-separated scope member."""
+    return tuple(value.split()) if isinstance(value, str) else None
 
 
 def _invalid(problem: str, details: dict[str, Any]) -> OidcTokenError:
@@ -63,11 +88,10 @@ def _optional_token(
     body: dict[str, Any], name: str, details: dict[str, Any]
 ) -> str | None:
     """Return a token of the response that may be absent, null or a string."""
-    match body.get(name):
-        case None | str() as value:
-            return value
-        case _:
-            raise _invalid(f"{name} must be a string", details)
+    value = body.get(name)
+    if value is not None and not isinstance(value, str):
+        raise _invalid(f"{name} must be a string", details)
+    return value
 
 
 def _parse_token_response(
@@ -91,7 +115,11 @@ def _parse_token_response(
     if require_id_token and id_token is None:
         raise _invalid("id_token is required", details)
     return TokenResponse(
-        access_token=access_token, id_token=id_token, refresh_token=refresh_token
+        access_token=access_token,
+        id_token=id_token,
+        refresh_token=refresh_token,
+        expires_in=_expires_in(body.get("expires_in")),
+        scope=_scope(body.get("scope")),
     )
 
 
@@ -103,9 +131,9 @@ def classify_token_response(
     With ``require_id_token``, a successful response without an ID token is
     refused, as OpenID Connect requires of the authorization code grant.
 
-    The order matters: only a revoked or expired grant ends sessions, while
-    another error, such as invalid_client, is a configuration problem the
-    provider may recover from.
+    The order matters: only invalid_grant, a revoked or expired grant, ends
+    sessions. Any other refusal, such as invalid_client or a 403 from a proxy
+    without an OAuth error, is OidcTokenError: the provider may recover.
     """
     if is_transient(status):
         raise OidcTransientError(f"Token endpoint returned status {status}")
@@ -128,13 +156,19 @@ def classify_token_response(
         "error_description": _string_member(decoded, "error_description"),
     }
 
-    if error == "invalid_grant" or (status >= 400 and error is None):
+    if error == "invalid_grant":
         raise OidcInvalidGrantError(
             f"The identity provider rejected the grant ({status})", **details
         )
     if status >= 400:
         raise OidcTokenError(
-            f"The identity provider refused the request: {error!r}", **details
+            f"The identity provider refused the request ({status}): {error!r}",
+            **details,
+        )
+    # RFC 6749 section 5.1: a successful response is a 200.
+    if status != HTTPStatus.OK:
+        raise OidcTokenError(
+            f"Token endpoint returned status {status}, not 200", **details
         )
     if decoded is None:
         raise OidcTokenError("Token endpoint returned invalid JSON", **details)

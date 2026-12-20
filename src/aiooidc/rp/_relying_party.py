@@ -1,7 +1,8 @@
 """The OpenID Connect relying party: caches, locks and orchestration."""
 
-import asyncio
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Mapping, Sequence
+from dataclasses import dataclass, field
+import hmac
 import time
 from typing import Any
 
@@ -13,13 +14,13 @@ from aiooidc._core.client_auth import (
     require_client_auth_method,
     select_client_auth_method,
 )
-from aiooidc._core.decoding import string_list
 from aiooidc._core.errors import (
     IdTokenErrorReason,
     OidcAuthorizationResponseError,
     OidcConfigurationError,
     OidcError,
     OidcIdTokenError,
+    OidcTokenError,
 )
 from aiooidc._core.id_token import (
     accepted_algorithms,
@@ -34,27 +35,88 @@ from aiooidc._core.pkce import (
     build_authorization_url,
     pkce_parameters,
 )
-from aiooidc._core.policy import DEFAULT_POLICY, DISCOVERY_PATH, Policy
+from aiooidc._core.policy import (
+    DEFAULT_POLICY,
+    DISCOVERY_PATH,
+    Policy,
+    require_scopes,
+    require_strings,
+)
 from aiooidc._core.tokens import GrantType, TokenResponse, TokenTypeHint
 from aiooidc._core.urls import require_issuer, require_url
+from aiooidc.rp._cache import Cached
 from aiooidc.rp._discovery import fetch_provider_metadata
 from aiooidc.rp._http import bearer_get, get_json, post_revocation, post_token_request
 from aiooidc.rp._session import SessionOwner
 
 
-def _require_strings(values: Collection[str], name: str) -> frozenset[str]:
-    """Return an argument of non-empty strings, such as the issuer aliases."""
-    match values:
-        # A bare string would make every one of its characters an entry.
-        case str() | bytes():
-            raise OidcConfigurationError(
-                f"{name} must be a collection of strings, not a string"
+@dataclass(frozen=True, kw_only=True, slots=True)
+class SignIn:
+    """A completed sign-in: the tokens, and the verified claims of the ID token."""
+
+    tokens: TokenResponse
+    claims: dict[str, Any] = field(repr=False)
+
+
+# 2**31 - 1 seconds, some 68 years: more is no limit, and it keeps
+# now - max_age a float that cannot overflow.
+_MAX_MAX_AGE = 2**31 - 1
+
+
+def _require_max_age(max_age: int | None) -> None:
+    """Refuse a max_age that is not a whole number of seconds in range."""
+    if max_age is not None and (
+        isinstance(max_age, bool)
+        or not isinstance(max_age, int)
+        or not 0 <= max_age <= _MAX_MAX_AGE
+    ):
+        raise OidcConfigurationError(
+            f"max_age must be an int from 0 to {_MAX_MAX_AGE} seconds"
+        )
+
+
+# The parameters of the callback that complete_sign_in reads.
+_CALLBACK_PARAMS = ("state", "iss", "error", "error_description", "code")
+
+
+def _read_callback(callback: Mapping[str, str]) -> dict[str, str]:
+    """Return the parameters of the callback that are read, each one string.
+
+    The callback is the browser's, so its values are checked whatever the
+    annotation says. A parameter sent twice is refused (RFC 6749 section 3.1)
+    when the mapping can tell, as a multidict such as aiohttp's
+    ``request.query`` can.
+    """
+    untrusted: Mapping[str, object] = callback
+    getall = getattr(callback, "getall", None)
+    params: dict[str, str] = {}
+    for name in _CALLBACK_PARAMS:
+        if name not in untrusted:
+            continue
+        if getall is not None and len(getall(name)) > 1:
+            raise OidcAuthorizationResponseError(
+                f"The callback has the {name} parameter more than once"
             )
-        case _:
-            entries = string_list(list(values))
-    if entries is None or not all(entries):
-        raise OidcConfigurationError(f"{name} must be non-empty strings")
-    return frozenset(entries)
+        if not isinstance(value := untrusted[name], str):
+            raise OidcAuthorizationResponseError(
+                f"The {name} parameter of the callback is not a string"
+            )
+        params[name] = value
+    return params
+
+
+def _require_nonempty(value: str | None, name: str) -> None:
+    """Refuse an empty or missing state or nonce, which would check nothing."""
+    if not value:
+        raise OidcConfigurationError(f"{name} must be a non-empty string")
+
+
+def _same(received: str | None, expected: str) -> bool:
+    """Return if a callback parameter equals a stored value, in constant time."""
+    return received is not None and hmac.compare_digest(
+        received.encode("utf-8", "surrogatepass"),
+        expected.encode("utf-8", "surrogatepass"),
+    )
 
 
 class RelyingParty(SessionOwner):
@@ -94,12 +156,14 @@ class RelyingParty(SessionOwner):
             "discovery_url",
             allow_http=allow_http,
         )
-        self._scopes = tuple(scopes)
+        self._scopes = require_scopes(scopes)
         if "openid" not in self._scopes:
             raise OidcConfigurationError("scopes must include openid")
-        self._issuer_aliases = _require_strings(issuer_aliases, "issuer_aliases")
-        self._trusted_audiences = _require_strings(
-            trusted_audiences, "trusted_audiences"
+        self._issuer_aliases = frozenset(
+            require_strings(issuer_aliases, "issuer_aliases")
+        )
+        self._trusted_audiences = frozenset(
+            require_strings(trusted_audiences, "trusted_audiences")
         )
         self._token_endpoint_auth_method = (
             None
@@ -113,14 +177,11 @@ class RelyingParty(SessionOwner):
         self._client_secret = client_secret
         self._policy = policy
 
-        self._metadata: ProviderMetadata | None = None
-        self._metadata_fetched_at = 0.0
-        self._metadata_lock = asyncio.Lock()
-
-        self._jwks: tuple[SigningKey, ...] | None = None
-        self._jwks_fetched_at = 0.0
-        self._jwks_forced_at = 0.0
-        self._jwks_lock = asyncio.Lock()
+        self._metadata = Cached("discovery document", self._fetch_metadata)
+        self._jwks = Cached("key set", self._fetch_jwks)
+        # When the key set was last refetched for an unknown key id, on the
+        # monotonic clock; None before the first time.
+        self._jwks_refetched_at: float | None = None
 
     @property
     def issuer(self) -> str:
@@ -165,40 +226,62 @@ class RelyingParty(SessionOwner):
     async def metadata(self) -> ProviderMetadata:
         """Return the provider metadata, fetching it when the cache is cold.
 
-        A failure is not cached: the next call fetches again.
+        A failure is not cached: the next call fetches again. While the
+        provider fails with a transient error, expired metadata is used for
+        up to ``Policy.max_stale``.
         """
-        async with self._metadata_lock:
-            if (
-                self._metadata is not None
-                and time.time() - self._metadata_fetched_at < self._policy.discovery_ttl
-            ):
-                return self._metadata
+        metadata, _ = await self._metadata.get(
+            ttl=self._policy.discovery_ttl,
+            max_stale=self._policy.max_stale,
+            retry_interval=self._policy.jwks_refetch_cooldown,
+        )
+        return metadata
 
-            metadata = await fetch_provider_metadata(
-                self._client_session(),
-                self._discovery_url,
-                expected_issuer=self._issuer,
-                policy=self._policy,
-            )
-            self._metadata = metadata
-            self._metadata_fetched_at = time.time()
-            return metadata
+    async def _fetch_metadata(self) -> ProviderMetadata:
+        """Fetch and validate the discovery document."""
+        return await fetch_provider_metadata(
+            self._client_session(),
+            self._discovery_url,
+            expected_issuer=self._issuer,
+            policy=self._policy,
+        )
 
     async def authorization_url(
-        self, *, redirect_uri: str, state: str, nonce: str, code_verifier: str
+        self,
+        *,
+        redirect_uri: str,
+        state: str,
+        nonce: str,
+        code_verifier: str,
+        max_age: int | None = None,
+        extra_params: Mapping[str, str] | None = None,
     ) -> str:
-        """Return the URL to send the user to, with PKCE S256."""
+        """Return the URL to send the user to, with PKCE S256.
+
+        ``max_age`` asks the provider to authenticate the user again when
+        the last authentication is older; pass the same value when the ID
+        token is verified. ``extra_params`` are other parameters, such as
+        prompt or login_hint; one that clashes with a parameter set here is
+        refused.
+        """
         metadata = await self.metadata()
+        _require_nonempty(state, "state")
+        _require_nonempty(nonce, "nonce")
+        _require_max_age(max_age)
+        extra = {
+            "scope": " ".join(self._scopes),
+            "nonce": nonce,
+            **pkce_parameters(code_verifier),
+        }
+        if max_age is not None:
+            extra["max_age"] = str(max_age)
         return build_authorization_url(
             metadata.authorization_endpoint,
             client_id=self._client_id,
             redirect_uri=redirect_uri,
             state=state,
-            extra={
-                "scope": " ".join(self._scopes),
-                "nonce": nonce,
-                **pkce_parameters(code_verifier),
-            },
+            extra=extra,
+            extra_params=extra_params,
         )
 
     async def verify_authorization_response_issuer(self, iss: str | None) -> None:
@@ -225,7 +308,8 @@ class RelyingParty(SessionOwner):
         """Exchange an authorization code for tokens.
 
         A response without an ID token is refused with OidcTokenError. A bad
-        code verifier is a ValueError, raised before anything is sent.
+        code verifier is an OidcConfigurationError, raised before anything is
+        sent.
         """
         return await self._token_request(
             authorization_code_grant(
@@ -296,7 +380,8 @@ class RelyingParty(SessionOwner):
         )
         match body:
             case {"sub": str(sub)} if sub == subject:
-                return body
+                userinfo: dict[str, Any] = body
+                return userinfo
             case {"sub": str()}:
                 raise OidcIdTokenError(
                     "Userinfo response describes a different subject",
@@ -325,11 +410,10 @@ class RelyingParty(SessionOwner):
         if token_type_hint is not None:
             # The plain string: the form holds str values only.
             data["token_type_hint"] = str(token_type_hint)
-        # RFC 8414 section 2: absent, the token endpoint's methods apply.
+        # RFC 8414 section 2: absent, the methods default to
+        # client_secret_basic, as they do for an empty list here.
         form, headers = self._client_auth(
-            data,
-            metadata.revocation_endpoint_auth_methods_supported
-            or metadata.token_endpoint_auth_methods_supported,
+            data, metadata.revocation_endpoint_auth_methods_supported
         )
         return await post_revocation(
             self._client_session(),
@@ -339,21 +423,85 @@ class RelyingParty(SessionOwner):
             policy=self._policy,
         )
 
+    async def complete_sign_in(
+        self,
+        callback: Mapping[str, str],
+        *,
+        state: str,
+        nonce: str,
+        code_verifier: str,
+        redirect_uri: str,
+        max_age: int | None = None,
+    ) -> SignIn:
+        """Check the callback, redeem its code and verify the ID token.
+
+        ``callback`` holds the query parameters the browser came back with,
+        such as aiohttp's ``request.query``. ``state``, ``nonce``,
+        ``code_verifier``, ``redirect_uri`` and ``max_age`` are the values
+        the authorization URL of this browser was built with.
+
+        A callback whose state differs, that names another issuer, that
+        carries an error or that has no code is refused with
+        OidcAuthorizationResponseError before anything is sent.
+        """
+        _require_nonempty(state, "state")
+        _require_nonempty(nonce, "nonce")
+        _require_max_age(max_age)
+        params = _read_callback(callback)
+        if not _same(params.get("state"), state):
+            raise OidcAuthorizationResponseError(
+                "The state of the callback does not match this browser's"
+            )
+        await self.verify_authorization_response_issuer(params.get("iss"))
+        if (error := params.get("error")) is not None:
+            raise OidcAuthorizationResponseError(
+                f"The identity provider refused the sign-in: {error!r}",
+                error=error,
+                error_description=params.get("error_description"),
+            )
+        if not (code := params.get("code")):
+            raise OidcAuthorizationResponseError("The callback has no code")
+
+        tokens = await self.exchange_code(
+            code=code, redirect_uri=redirect_uri, code_verifier=code_verifier
+        )
+        if tokens.id_token is None:  # pragma: no cover  # exchange_code refuses it
+            raise OidcTokenError("Token endpoint response has no ID token")
+        claims = await self.verify_id_token(
+            tokens.id_token,
+            nonce=nonce,
+            access_token=tokens.access_token,
+            max_age=max_age,
+        )
+        return SignIn(tokens=tokens, claims=claims)
+
     async def verify_id_token(
         self,
         id_token: str,
         *,
-        nonce: str | None,
+        nonce: str | None = None,
+        original_claims: Mapping[str, Any] | None = None,
         access_token: str | None,
-        expected_subject: str | None,
+        max_age: int | None = None,
     ) -> dict[str, Any]:
         """Verify an ID token and return its claims.
 
-        Pass ``nonce=None`` for a refreshed ID token, which has none, and the
-        subject of the session as ``expected_subject`` after a refresh. A
-        failure to fetch the metadata or the key set is raised as it is
+        Pass exactly one of ``nonce``, the one of the authorization URL, and
+        ``original_claims``, the claims of the ID token of the sign-in, for
+        an ID token returned by refresh (OpenID Connect Core 12.2). Pass the
+        access token that came with the ID token to check its at_hash, and
+        the ``max_age`` of the authorization URL to check auth_time.
+
+        A failure to fetch the metadata or the key set is raised as it is
         (OidcTransientError or OidcDiscoveryError), not as an ID token error.
         """
+        if (nonce is None) == (original_claims is None):
+            raise OidcConfigurationError(
+                "Pass exactly one of nonce and original_claims"
+            )
+        if nonce is not None:
+            _require_nonempty(nonce, "nonce")
+        _require_max_age(max_age)
         metadata = await self.metadata()
         accepted = accepted_algorithms(
             metadata.id_token_signing_alg_values_supported,
@@ -372,21 +520,51 @@ class RelyingParty(SessionOwner):
             trusted_audiences=self._trusted_audiences,
             leeway=self._policy.leeway,
             nonce=nonce,
+            original_claims=original_claims,
             access_token=access_token,
-            expected_subject=expected_subject,
+            max_age=max_age,
         )
+
+    async def _fetch_jwks(self) -> tuple[SigningKey, ...]:
+        """Fetch and parse the key set."""
+        metadata = await self.metadata()
+        document = await get_json(
+            self._client_session(),
+            metadata.jwks_uri,
+            what="key set",
+            policy=self._policy,
+            accept="application/jwk-set+json, application/json",
+        )
+        return parse_key_set(document)
+
+    async def _keys(
+        self, *, fetched_after: float | None = None
+    ) -> tuple[SigningKey, ...]:
+        """Return the cached key set, fetching it when needed."""
+        keys, _ = await self._jwks.get(
+            ttl=self._policy.jwks_ttl,
+            max_stale=self._policy.max_stale,
+            retry_interval=self._policy.jwks_refetch_cooldown,
+            fetched_after=fetched_after,
+        )
+        return keys
 
     async def _signing_key(self, kid: Any) -> SigningKey:
         """Return the key for a key id, refetching the key set if needed."""
-        key = await self._lookup_key(kid)
+        key = select_key(await self._keys(), kid)
 
-        # An unknown key id usually means rotation, which may come right after a
-        # regular fetch, so only refetches for unknown key ids are rate limited.
+        # An unknown key id usually means rotation, which may come right after
+        # a regular fetch, so only refetches for unknown key ids are rate
+        # limited. The cooldown starts once a refetch succeeded, so a failed
+        # one does not lock out the keys of a rotation.
+        now = time.monotonic()
         if key is None and (
-            time.time() - self._jwks_forced_at >= self._policy.jwks_refetch_cooldown
+            self._jwks_refetched_at is None
+            or now - self._jwks_refetched_at >= self._policy.jwks_refetch_cooldown
         ):
-            self._jwks_forced_at = time.time()
-            key = await self._lookup_key(kid, force_refresh=True)
+            key = select_key(await self._keys(fetched_after=now), kid)
+            # From when the refetch ended, which may be long after it started.
+            self._jwks_refetched_at = time.monotonic()
 
         if key is None:
             raise OidcIdTokenError(
@@ -395,24 +573,3 @@ class RelyingParty(SessionOwner):
             )
         check_key_use(key, kid)
         return key
-
-    async def _lookup_key(
-        self, kid: Any, *, force_refresh: bool = False
-    ) -> SigningKey | None:
-        """Return the matching key from the cached key set."""
-        async with self._jwks_lock:
-            if (
-                force_refresh
-                or self._jwks is None
-                or time.time() - self._jwks_fetched_at >= self._policy.jwks_ttl
-            ):
-                metadata = await self.metadata()
-                document = await get_json(
-                    self._client_session(),
-                    metadata.jwks_uri,
-                    what="key set",
-                    policy=self._policy,
-                )
-                self._jwks = parse_key_set(document)
-                self._jwks_fetched_at = time.time()
-            return select_key(self._jwks, kid)

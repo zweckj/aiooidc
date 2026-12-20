@@ -351,3 +351,19 @@ async def test_discovery_issuer_aliases_do_not_apply(
 
     with pytest.raises(OidcDiscoveryError, match="does not match"):
         await client.metadata()
+
+
+async def test_stale_discovery_is_used_while_the_provider_fails(
+    rp: RelyingParty, idp: FakeProvider, clock: Clock
+) -> None:
+    """Test expired metadata is used after a transient failure, up to max_stale."""
+    metadata = await rp.metadata()
+    clock.tick(rp.policy.discovery_ttl)
+    idp.reply("GET", DISCOVERY_PATH, Reply(status=503))
+
+    assert await rp.metadata() is metadata
+    assert len(idp.requests_to(DISCOVERY_PATH)) == 2
+
+    clock.tick(rp.policy.max_stale)
+    with pytest.raises(OidcTransientError):
+        await rp.metadata()

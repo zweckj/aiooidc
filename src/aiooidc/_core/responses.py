@@ -30,7 +30,7 @@ def is_transient(status: int) -> bool:
 
 def json_document_reads_body(status: int) -> bool:
     """Return if the body of a discovery document or key set response is read."""
-    return status < 300
+    return status == HTTPStatus.OK
 
 
 def classify_json_document(
@@ -41,7 +41,8 @@ def classify_json_document(
         raise OidcDiscoveryError(f"The {what} URL redirects elsewhere")
     if is_transient(status):
         raise OidcTransientError(f"Got status {status} fetching the {what}")
-    if status >= 400:
+    # OpenID Connect Discovery section 4.2: a successful response is a 200.
+    if status != HTTPStatus.OK:
         raise OidcDiscoveryError(f"Got status {status} fetching the {what}")
     if len(body) > max_bytes:
         raise OidcDiscoveryError(f"The {what} is larger than {max_bytes} bytes")
@@ -57,9 +58,13 @@ def bearer_reads_body(status: int) -> bool:
 
 
 def classify_bearer_response(
-    status: int, body: bytes, *, endpoint: str, max_bytes: int
+    status: int, body: bytes, *, content_type: str, endpoint: str, max_bytes: int
 ) -> Any:
-    """Return the decoded body of a bearer request's response."""
+    """Return the decoded body of a bearer request's response.
+
+    A signed response (application/jwt, as userinfo may send) is refused by
+    name: its signature cannot be checked here.
+    """
     label = endpoint.capitalize()
     if is_redirect(status):
         raise OidcError(f"The {endpoint} endpoint URL redirects elsewhere")
@@ -67,10 +72,15 @@ def classify_bearer_response(
         raise OidcAccessTokenRejectedError("The identity provider rejected the token")
     if is_transient(status):
         raise OidcTransientError(f"{label} endpoint returned status {status}")
-    if status >= 400:
-        raise OidcError(f"{label} endpoint returned status {status}")
+    if status != HTTPStatus.OK:
+        raise OidcError(f"{label} endpoint returned status {status}, not 200")
     if len(body) > max_bytes:
         raise OidcError(f"{label} endpoint returned more than {max_bytes} bytes")
+    if content_type == "application/jwt":
+        raise OidcError(
+            f"{label} endpoint returned a signed JWT, which is not supported:"
+            " register the client for a plain JSON response"
+        )
     try:
         return decode_json(body)
     except ValueError as err:
@@ -80,9 +90,10 @@ def classify_bearer_response(
 def classify_revocation_status(status: int) -> bool:
     """Return True for a revocation the endpoint accepted.
 
-    The body of a revocation response is never read.
+    The body of a revocation response is never read. RFC 7009 section 2.2
+    answers a revocation with a 200.
     """
-    if 200 <= status < 300:
+    if status == HTTPStatus.OK:
         return True
     if is_transient(status):
         raise OidcTransientError(f"Revocation endpoint returned status {status}")

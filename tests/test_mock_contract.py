@@ -23,7 +23,14 @@ from aiooidc.rp import (
     bearer_get_json,
     discover,
 )
-from tests.tokens import CLIENT_ID, SUBJECT, discovery_document, jwk, make_id_token
+from tests.tokens import (
+    CLIENT_ID,
+    NONCE,
+    SUBJECT,
+    discovery_document,
+    jwk,
+    make_id_token,
+)
 
 ISSUER = "https://idp.example.com"
 DISCOVERY_URL = f"{ISSUER}/.well-known/openid-configuration"
@@ -220,7 +227,7 @@ async def test_every_operation_keeps_the_mock_contract(
     )
     await client.refresh("rt")
     claims = await client.verify_id_token(
-        make_id_token(ISSUER), nonce=None, access_token=None, expected_subject=None
+        make_id_token(ISSUER), nonce=NONCE, access_token=None
     )
     assert await client.userinfo(tokens.access_token, subject=claims["sub"])
     assert await client.revoke("rt") is True
@@ -259,6 +266,7 @@ async def test_every_operation_keeps_the_mock_contract(
     bearer = next(call for call in stand_in.mock_calls if call[1].endswith("/user"))
     assert bearer[3] == {
         "X-Api-Version": "1",
+        "Accept": "application/json",
         "Authorization": "Bearer at",
     }
     revoke = next(call for call in stand_in.mock_calls if call[1].endswith("/revoke"))

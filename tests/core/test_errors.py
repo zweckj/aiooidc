@@ -96,6 +96,7 @@ def test_public_names() -> None:
             "Policy",
             "ProviderMetadata",
             "RelyingParty",
+            "SignIn",
             "SigningAlgorithm",
             "TokenResponse",
             "TokenTypeHint",

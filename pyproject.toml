@@ -76,6 +76,12 @@ fail_under = 100
 show_missing = true
 exclude_also = ["if TYPE_CHECKING:", "@overload"]
 
+# Applications that check with mypy read the annotations of src, so it is held
+# to mypy as well; ty checks src and tests.
+[tool.mypy]
+files = ["src"]
+strict = true
+
 [tool.ty.src]
 include = ["src", "tests"]
 
@@ -132,6 +138,7 @@ known-first-party = ["aiooidc"]
 
 [dependency-groups]
 dev = [
+    "mypy>=2.5.0",
     "pytest>=9.2.0",
     "pytest-aiohttp>=1.1.1",
     "pytest-asyncio>=1.5.0",

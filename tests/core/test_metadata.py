@@ -34,7 +34,7 @@ def test_parsed() -> None:
             revocation_endpoint=f"{BASE}/revoke",
             token_endpoint_auth_methods_supported=["client_secret_post"],
             revocation_endpoint_auth_methods_supported=["client_secret_basic"],
-            scopes_supported=["openid", "email"],
+            scopes_supported=["not", 1, "checked"],
             code_challenge_methods_supported=["plain", "S256"],
             authorization_response_iss_parameter_supported=True,
             end_session_endpoint="http://not-checked.example.com",
@@ -51,7 +51,6 @@ def test_parsed() -> None:
         id_token_signing_alg_values_supported=("RS256",),
         token_endpoint_auth_methods_supported=("client_secret_post",),
         revocation_endpoint_auth_methods_supported=("client_secret_basic",),
-        scopes_supported=("openid", "email"),
         code_challenge_methods_supported=("plain", "S256"),
         authorization_response_iss_parameter_supported=True,
     )
@@ -73,7 +72,6 @@ def test_minimal() -> None:
     assert metadata.id_token_signing_alg_values_supported == ()
     assert metadata.token_endpoint_auth_methods_supported == ()
     assert metadata.revocation_endpoint_auth_methods_supported == ()
-    assert metadata.scopes_supported == ()
     assert metadata.code_challenge_methods_supported == ()
     assert metadata.authorization_response_iss_parameter_supported is False
 
@@ -123,7 +121,6 @@ def test_document_must_be_an_object(document: Any) -> None:
                 "id_token_signing_alg_values_supported",
                 "token_endpoint_auth_methods_supported",
                 "revocation_endpoint_auth_methods_supported",
-                "scopes_supported",
                 "code_challenge_methods_supported",
             )
             for override in (
@@ -166,7 +163,6 @@ def test_optional_endpoint_null_is_absent(name: str) -> None:
         "id_token_signing_alg_values_supported",
         "token_endpoint_auth_methods_supported",
         "revocation_endpoint_auth_methods_supported",
-        "scopes_supported",
     ],
 )
 def test_empty_arrays_pass(name: str) -> None:
