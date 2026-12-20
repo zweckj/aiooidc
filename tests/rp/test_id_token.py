@@ -740,8 +740,9 @@ async def test_refreshed_token_names_every_change(
     ("auth_time", "max_age", "reason"),
     [
         (0, 3600, None),
-        # The leeway of 30 seconds applies.
-        (-3600 - 29, 3600, None),
+        # The leeway of 30 seconds applies. Not closer to its edge: the test's
+        # clock is cut to whole seconds and runs before the check's.
+        (-3600 - 20, 3600, None),
         (-3600 - 31, 3600, IdTokenErrorReason.AUTH_TIME_TOO_OLD),
         (-1, 0, None),
         (-31, 0, IdTokenErrorReason.AUTH_TIME_TOO_OLD),
