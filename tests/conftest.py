@@ -2,7 +2,6 @@
 
 from collections.abc import AsyncIterator, Iterator
 import ssl
-import time
 from typing import Any
 
 from aiohttp import ClientSession, DummyCookieJar, TCPConnector
@@ -105,8 +104,13 @@ class Clock:
     """The monotonic time the caches see; the claims are checked on the real one."""
 
     def __init__(self) -> None:
-        """Start at the real monotonic time."""
-        self.now = time.monotonic()
+        """Start at a fixed instant.
+
+        Not the machine's monotonic time: float sums such as start + 60 - start
+        round differently at different starts, which made the outcome of a
+        boundary depend on the machine's uptime.
+        """
+        self.now = 1_000_000.0
 
     def monotonic(self) -> float:
         """Return the current time."""
