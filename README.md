@@ -16,9 +16,8 @@ pip install aiooidc
 - Python 3.12 or newer.
 - Runtime dependencies: `aiohttp`, `cryptography`, `PyJWT[crypto]` and `yarl`.
 - Typed (`py.typed`), checked with mypy `--strict` and ty.
-- Pre-releases may break the API; the
-  [changelog](https://github.com/zweckj/aiooidc/blob/main/CHANGELOG.md) says what to
-  change.
+- Pre-releases may break the API; the notes of each
+  [release](https://github.com/zweckj/aiooidc/releases) say what to change.
 
 ## What it supports
 

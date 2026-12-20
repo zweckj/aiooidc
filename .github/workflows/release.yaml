@@ -1,6 +1,8 @@
 name: Release
 
-# Pushing the tag vX.Y.Z releases that version:
+# Pushing the tag vX.Y.Z releases that version. The tag is annotated, and its
+# message is the release notes in Markdown (git tag -a --cleanup=verbatim -F
+# notes.md vX.Y.Z; the default cleanup deletes lines that start with "#"):
 #
 #   1. test and build;
 #   2. sign the files with sigstore and attach them to a *draft* GitHub release;
@@ -90,6 +92,25 @@ jobs:
           verify: true
           verify-cert-identity: ${{ github.server_url }}/${{ github.workflow_ref }}
           verify-oidc-issuer: https://token.actions.githubusercontent.com
+      - name: Write the release notes from the tag message
+        run: |
+          ref="$(gh api "repos/${GH_REPO}/git/ref/tags/${TAG}")"
+          if [ "$(jq -r .object.type <<< "${ref}")" != "tag" ]; then
+            echo "::error::${TAG} is a lightweight tag; push an annotated tag whose message is the release notes"
+            exit 1
+          fi
+          gh api "repos/${GH_REPO}/git/tags/$(jq -r .object.sha <<< "${ref}")" \
+            --jq .message > notes.md
+          if [ -z "$(tr -d '[:space:]' < notes.md)" ]; then
+            echo "::error::The message of ${TAG} is empty; it has to hold the release notes"
+            exit 1
+          fi
+          # The release before this one, drafts aside, for the compare link.
+          previous="$(gh release list --exclude-drafts --limit 1 --json tagName --jq '.[0].tagName // empty')"
+          if [ -n "${previous}" ]; then
+            printf '\n**Full diff**: %s/%s/compare/%s...%s\n' \
+              "${GITHUB_SERVER_URL}" "${GH_REPO}" "${previous}" "${TAG}" >> notes.md
+          fi
       - name: Remove the draft of an earlier attempt
         run: |
           if [ "$(gh release view "${TAG}" --json isDraft --jq .isDraft 2>/dev/null)" = "true" ]; then
@@ -103,7 +124,7 @@ jobs:
             --draft \
             --verify-tag \
             --title "${TAG}" \
-            --generate-notes \
+            --notes-file notes.md \
             --prerelease="${PRERELEASE}"
 
   publish:
