@@ -58,12 +58,57 @@ class SignIn:
     claims: dict[str, Any] = field(repr=False)
 
 
+# 2**31 - 1 seconds, some 68 years: more is no limit, and it keeps
+# now - max_age a float that cannot overflow.
+_MAX_MAX_AGE = 2**31 - 1
+
+
 def _require_max_age(max_age: int | None) -> None:
-    """Refuse a max_age that is not a whole number of seconds, 0 or more."""
+    """Refuse a max_age that is not a whole number of seconds in range."""
     if max_age is not None and (
-        isinstance(max_age, bool) or not isinstance(max_age, int) or max_age < 0
+        isinstance(max_age, bool)
+        or not isinstance(max_age, int)
+        or not 0 <= max_age <= _MAX_MAX_AGE
     ):
-        raise OidcConfigurationError("max_age must be an int of 0 or more seconds")
+        raise OidcConfigurationError(
+            f"max_age must be an int from 0 to {_MAX_MAX_AGE} seconds"
+        )
+
+
+# The parameters of the callback that complete_sign_in reads.
+_CALLBACK_PARAMS = ("state", "iss", "error", "error_description", "code")
+
+
+def _read_callback(callback: Mapping[str, str]) -> dict[str, str]:
+    """Return the parameters of the callback that are read, each one string.
+
+    The callback is the browser's, so its values are checked whatever the
+    annotation says. A parameter sent twice is refused (RFC 6749 section 3.1)
+    when the mapping can tell, as a multidict such as aiohttp's
+    ``request.query`` can.
+    """
+    untrusted: Mapping[str, object] = callback
+    getall = getattr(callback, "getall", None)
+    params: dict[str, str] = {}
+    for name in _CALLBACK_PARAMS:
+        if name not in untrusted:
+            continue
+        if getall is not None and len(getall(name)) > 1:
+            raise OidcAuthorizationResponseError(
+                f"The callback has the {name} parameter more than once"
+            )
+        if not isinstance(value := untrusted[name], str):
+            raise OidcAuthorizationResponseError(
+                f"The {name} parameter of the callback is not a string"
+            )
+        params[name] = value
+    return params
+
+
+def _require_nonempty(value: str | None, name: str) -> None:
+    """Refuse an empty or missing state or nonce, which would check nothing."""
+    if not value:
+        raise OidcConfigurationError(f"{name} must be a non-empty string")
 
 
 def _same(received: str | None, expected: str) -> bool:
@@ -220,6 +265,8 @@ class RelyingParty(SessionOwner):
         refused.
         """
         metadata = await self.metadata()
+        _require_nonempty(state, "state")
+        _require_nonempty(nonce, "nonce")
         _require_max_age(max_age)
         extra = {
             "scope": " ".join(self._scopes),
@@ -333,7 +380,8 @@ class RelyingParty(SessionOwner):
         )
         match body:
             case {"sub": str(sub)} if sub == subject:
-                return body
+                userinfo: dict[str, Any] = body
+                return userinfo
             case {"sub": str()}:
                 raise OidcIdTokenError(
                     "Userinfo response describes a different subject",
@@ -396,21 +444,22 @@ class RelyingParty(SessionOwner):
         carries an error or that has no code is refused with
         OidcAuthorizationResponseError before anything is sent.
         """
-        if not state:
-            raise OidcConfigurationError("state must be a non-empty string")
+        _require_nonempty(state, "state")
+        _require_nonempty(nonce, "nonce")
         _require_max_age(max_age)
-        if not _same(callback.get("state"), state):
+        params = _read_callback(callback)
+        if not _same(params.get("state"), state):
             raise OidcAuthorizationResponseError(
                 "The state of the callback does not match this browser's"
             )
-        await self.verify_authorization_response_issuer(callback.get("iss"))
-        if (error := callback.get("error")) is not None:
+        await self.verify_authorization_response_issuer(params.get("iss"))
+        if (error := params.get("error")) is not None:
             raise OidcAuthorizationResponseError(
                 f"The identity provider refused the sign-in: {error!r}",
                 error=error,
-                error_description=callback.get("error_description"),
+                error_description=params.get("error_description"),
             )
-        if not (code := callback.get("code")):
+        if not (code := params.get("code")):
             raise OidcAuthorizationResponseError("The callback has no code")
 
         tokens = await self.exchange_code(
@@ -450,6 +499,8 @@ class RelyingParty(SessionOwner):
             raise OidcConfigurationError(
                 "Pass exactly one of nonce and original_claims"
             )
+        if nonce is not None:
+            _require_nonempty(nonce, "nonce")
         _require_max_age(max_age)
         metadata = await self.metadata()
         accepted = accepted_algorithms(
@@ -512,7 +563,8 @@ class RelyingParty(SessionOwner):
             or now - self._jwks_refetched_at >= self._policy.jwks_refetch_cooldown
         ):
             key = select_key(await self._keys(fetched_after=now), kid)
-            self._jwks_refetched_at = now
+            # From when the refetch ended, which may be long after it started.
+            self._jwks_refetched_at = time.monotonic()
 
         if key is None:
             raise OidcIdTokenError(

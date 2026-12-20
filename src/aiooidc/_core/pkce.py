@@ -67,6 +67,27 @@ def authorization_code_grant(
     }
 
 
+# Parameters extra_params may not set, whether or not they are set here:
+# the library's own, and those that change how the response comes back or
+# replace the request (OAuth 2.0 Multiple Response Types, OIDC Core 6).
+_RESERVED_PARAMS = frozenset(
+    {
+        "response_type",
+        "client_id",
+        "redirect_uri",
+        "state",
+        "scope",
+        "nonce",
+        "max_age",
+        "code_challenge",
+        "code_challenge_method",
+        "response_mode",
+        "request",
+        "request_uri",
+    }
+)
+
+
 def build_authorization_url(
     authorization_endpoint: str,
     *,
@@ -80,8 +101,8 @@ def build_authorization_url(
 
     A parameter already on the endpoint is kept; one with the same name as ours
     is replaced in place. ``extra_params`` are the application's own, such as
-    prompt or login_hint; one that would replace a parameter set here is
-    refused.
+    prompt or login_hint; one the library sets or relies on is refused, even
+    when this URL does not set it.
     """
     params = {
         "response_type": "code",
@@ -91,9 +112,9 @@ def build_authorization_url(
         **extra,
     }
     if extra_params:
-        if clashes := sorted(params.keys() & extra_params.keys()):
+        if clashes := sorted((_RESERVED_PARAMS | params.keys()) & extra_params.keys()):
             raise OidcConfigurationError(
-                f"extra_params must not set {', '.join(clashes)}, which are set here"
+                f"extra_params must not set {', '.join(clashes)}"
             )
         params.update(extra_params)
     return str(URL(authorization_endpoint).update_query(params))

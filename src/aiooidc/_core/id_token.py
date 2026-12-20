@@ -244,14 +244,23 @@ def _check_max_age(
     """Require the user to have authenticated within max_age seconds.
 
     OpenID Connect Core 3.1.3.7 item 13: a client that asked for max_age
-    checks auth_time, which the provider then has to send.
+    checks auth_time, which the provider then has to send. An auth_time in
+    the future would pass every later check, so it is refused like an iat
+    in the future. The claim is only compared, never added to, so a huge
+    or fractional value cannot overflow.
     """
     if "auth_time" not in claims:
         raise OidcIdTokenError(
             "ID token has no auth_time, though max_age was asked for",
             reason=IdTokenErrorReason.MISSING_CLAIM,
         )
-    if claims["auth_time"] + max_age < now - leeway:
+    auth_time = claims["auth_time"]
+    if auth_time > now + leeway:
+        raise OidcIdTokenError(
+            "ID token auth_time is in the future",
+            reason=IdTokenErrorReason.NOT_YET_VALID,
+        )
+    if auth_time < now - leeway - max_age:
         raise OidcIdTokenError(
             "The user authenticated longer than max_age ago",
             reason=IdTokenErrorReason.AUTH_TIME_TOO_OLD,

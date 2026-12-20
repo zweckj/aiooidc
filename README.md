@@ -124,13 +124,16 @@ async def with_the_applications_session(session: ClientSession) -> RelyingParty:
 `verify_authorization_response_issuer`, `exchange_code` and `verify_id_token`.
 `verify_id_token` takes exactly one of `nonce` (a sign-in) and `original_claims` (a
 refresh); with `original_claims` the refreshed token must keep the subject, issuer,
-audience, `azp` and `auth_time` of the sign-in, and a `nonce` it carries must be the
+audience and `azp` of the sign-in, and an `auth_time` or `nonce` it carries must be the
 original one (OpenID Connect Core 12.2). Pass the access token that came with the ID token
 to check its `at_hash`, or `None`.
 
 To ask for a recent authentication, pass the same `max_age` to `authorization_url` and to
 `complete_sign_in` (or `verify_id_token`): the ID token must then carry an `auth_time`
-no older than that.
+no older than that, and not in the future. `extra_params` cannot set a parameter the
+library sets or relies on (`state`, `nonce`, `scope`, `max_age`, the PKCE parameters,
+`response_type`, `response_mode`, `request`, `request_uri` and the like), so pass
+`max_age` as its own argument.
 
 `TokenResponse` carries `expires_in` and the granted `scope` when the provider sends
 them; neither is used to decide anything.
@@ -258,8 +261,8 @@ Each rule links to a test that proves it.
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py).
 19. A code exchange must return an ID token. `test_exchange_code_requires_an_id_token` in
     [tests/rp/test_token_endpoint.py](tests/rp/test_token_endpoint.py).
-20. A refreshed ID token must keep the subject, issuer, audience, `azp`, `auth_time` and
-    `nonce` of the sign-in, and userinfo must describe the subject of the ID token.
+20. A refreshed ID token must keep the subject, issuer, audience and `azp` of the sign-in,
+    and an `auth_time` or `nonce` it carries must be the original one; userinfo must describe the subject of the ID token.
     `test_verify_id_token_refuses_another_subject` and `test_refreshed_token_refused` in
     [tests/rp/test_id_token.py](tests/rp/test_id_token.py),
     `test_userinfo_for_another_subject` in
@@ -317,6 +320,7 @@ uv run pytest            # tests; fails below 100% branch coverage
 uv run ruff check .      # lint
 uv run ruff format .     # format
 uv run ty check          # type check
+uv run mypy              # strict type check of src, as applications may run it
 ```
 
 ## Security

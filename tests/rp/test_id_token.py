@@ -746,12 +746,20 @@ async def test_refreshed_token_names_every_change(
         (-1, 0, None),
         (-31, 0, IdTokenErrorReason.AUTH_TIME_TOO_OLD),
         (None, 3600, IdTokenErrorReason.MISSING_CLAIM),
+        # Fractions are compared as they are.
+        (-10.5, 0, None),
+        # In the future, beyond the leeway, it would pass every later check.
+        (29, 0, None),
+        (31, 3600, IdTokenErrorReason.NOT_YET_VALID),
+        # Huge values are compared, never added to, so nothing overflows.
+        (10**400, 3600, IdTokenErrorReason.NOT_YET_VALID),
+        (-(10**400), 2**31 - 1, IdTokenErrorReason.AUTH_TIME_TOO_OLD),
     ],
 )
 async def test_max_age_checks_auth_time(
     rp: RelyingParty,
     idp: FakeProvider,
-    auth_time: int | None,
+    auth_time: float | None,
     max_age: int,
     reason: IdTokenErrorReason | None,
 ) -> None:
@@ -769,6 +777,14 @@ async def test_max_age_checks_auth_time(
     assert err.value.reason is reason
 
 
+async def test_empty_nonce_is_refused(rp: RelyingParty, idp: FakeProvider) -> None:
+    """Test nonce="" is refused, rather than matched against an empty claim."""
+    with pytest.raises(OidcConfigurationError, match="nonce"):
+        await verify(rp, make_id_token(idp.issuer, nonce=""), nonce="")
+
+    assert not idp.requests
+
+
 async def test_auth_time_unchecked_without_max_age(
     rp: RelyingParty, idp: FakeProvider
 ) -> None:
@@ -776,7 +792,7 @@ async def test_auth_time_unchecked_without_max_age(
     assert (await verify(rp, make_id_token(idp.issuer, auth_time=1)))["auth_time"] == 1
 
 
-@pytest.mark.parametrize("max_age", [-1, True, 1.5, "60"])
+@pytest.mark.parametrize("max_age", [-1, True, 1.5, "60", 2**31, 10**400])
 async def test_max_age_must_be_seconds(
     rp: RelyingParty, idp: FakeProvider, max_age: Any
 ) -> None:
@@ -1590,3 +1606,37 @@ async def test_documents_are_asked_for_as_json(
     assert idp.requests_to("/jwks")[0].headers["Accept"] == (
         "application/jwk-set+json, application/json"
     )
+
+
+async def test_cooldown_starts_when_the_refetch_ends(
+    rp: RelyingParty, idp: FakeProvider, clock: Clock
+) -> None:
+    """Test a slow refetch for an unknown key still gives a full cooldown."""
+    await verify(rp, make_id_token(idp.issuer))
+    fetch = rp._jwks._fetch  # noqa: SLF001  # to make the fetch take time
+
+    async def slow_fetch() -> Any:
+        clock.tick(30)
+        return await fetch()
+
+    rp._jwks._fetch = slow_fetch  # noqa: SLF001  # to make the fetch take time
+    bogus = make_id_token(idp.issuer, headers={"kid": "bogus"})
+
+    with pytest.raises(OidcIdTokenError):
+        await verify(rp, bogus)
+    clock.tick(rp.policy.jwks_refetch_cooldown - 1)
+    with pytest.raises(OidcIdTokenError):
+        await verify(rp, bogus)
+
+    assert len(idp.requests_to("/jwks")) == 2
+
+
+async def test_refreshed_auth_time_is_compared_only_with_an_original(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test a refreshed auth_time passes when the sign-in's token had none."""
+    original = id_token_claims(idp.issuer)
+
+    claims = await refreshed(rp, make_id_token(idp.issuer, auth_time=5), original)
+
+    assert claims["auth_time"] == 5

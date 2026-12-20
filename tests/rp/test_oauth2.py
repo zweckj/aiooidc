@@ -241,13 +241,14 @@ def test_oauth2_authorization_url_extra_params(session: ClientSession) -> None:
     )
 
     assert parse_qsl(urlsplit(url).query)[-1] == ("prompt", "consent")
-    with pytest.raises(OidcConfigurationError, match="must not set scope"):
-        client.authorization_url(
-            redirect_uri=REDIRECT_URI,
-            state="s",
-            code_verifier=CODE_VERIFIER,
-            extra_params={"scope": "admin"},
-        )
+    for name in ("scope", "response_mode", "request_uri"):
+        with pytest.raises(OidcConfigurationError, match=f"must not set {name}"):
+            client.authorization_url(
+                redirect_uri=REDIRECT_URI,
+                state="s",
+                code_verifier=CODE_VERIFIER,
+                extra_params={name: "x"},
+            )
 
 
 @pytest.mark.parametrize(

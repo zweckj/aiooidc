@@ -51,13 +51,23 @@ def _string_member(body: Any, name: str) -> str | None:
     return value if isinstance(value, str) else None
 
 
+# Enough for any lifetime: 10**18 seconds is longer than the universe is old.
+_MAX_EXPIRES_IN_DIGITS = 18
+
+
 def _expires_in(value: object) -> int | None:
     """Return the access token lifetime, or None when absent or unreadable.
 
     Advisory only, so a quirk does not fail the response: some providers send
     the number as a string of digits.
     """
-    if isinstance(value, str) and value.isdecimal() and value.isascii():
+    # Longer would be no lifetime, and int() refuses more than 4300 digits.
+    if (
+        isinstance(value, str)
+        and value.isdecimal()
+        and value.isascii()
+        and len(value) <= _MAX_EXPIRES_IN_DIGITS
+    ):
         return int(value)
     if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
         return value

@@ -321,7 +321,21 @@ async def test_authorization_url_max_age_and_extra_params(
 
 @pytest.mark.parametrize(
     "name",
-    ["state", "nonce", "scope", "code_challenge", "client_id", "response_type"],
+    [
+        "state",
+        "nonce",
+        "scope",
+        "code_challenge",
+        "code_challenge_method",
+        "client_id",
+        "redirect_uri",
+        "response_type",
+        # Reserved even when this URL does not set it.
+        "max_age",
+        "response_mode",
+        "request",
+        "request_uri",
+    ],
 )
 async def test_extra_params_cannot_replace_ours(
     rp: RelyingParty, idp: FakeProvider, name: str
@@ -367,6 +381,24 @@ async def test_authorization_url_refuses_a_bad_max_age(
             nonce="n",
             code_verifier=CODE_VERIFIER,
             max_age=max_age,
+        )
+
+
+@pytest.mark.parametrize(
+    ("state", "nonce", "name"),
+    [("", "n", "state"), ("s", "", "nonce")],
+)
+async def test_authorization_url_refuses_empty_state_and_nonce(
+    rp: RelyingParty, idp: FakeProvider, state: str, nonce: str, name: str
+) -> None:
+    """Test an empty state or nonce, which would check nothing, is refused."""
+    del idp
+    with pytest.raises(OidcConfigurationError, match=name):
+        await rp.authorization_url(
+            redirect_uri=REDIRECT_URI,
+            state=state,
+            nonce=nonce,
+            code_verifier=CODE_VERIFIER,
         )
 
 

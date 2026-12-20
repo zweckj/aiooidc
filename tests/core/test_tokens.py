@@ -144,6 +144,10 @@ def test_token_response_rows(status: int, body: bytes, error: type[OidcError]) -
             TokenResponse(access_token="at", expires_in=3599),
         ),
         (
+            OK | {"expires_in": "9" * 18},
+            TokenResponse(access_token="at", expires_in=int("9" * 18)),
+        ),
+        (
             OK | {"expires_in": 0, "scope": ""},
             TokenResponse(access_token="at", expires_in=0, scope=()),
         ),
@@ -159,6 +163,7 @@ def test_token_response_rows(status: int, body: bytes, error: type[OidcError]) -
                 ("1e3", {}),
                 ("-1", None),
                 ("\u0661", None),
+                ("1" * 19, None),
                 (None, None),
             )
         ),
@@ -175,6 +180,7 @@ def test_token_response_rows(status: int, body: bytes, error: type[OidcError]) -
         "all",
         "expiry-and-scope",
         "expiry-string",
+        "expiry-18-digits",
         "zero-and-empty",
         "negative",
         "bool",
@@ -182,6 +188,7 @@ def test_token_response_rows(status: int, body: bytes, error: type[OidcError]) -
         "exponent",
         "negative-string",
         "arabic-digit",
+        "19-digits",
         "nulls-advisory",
         "nulls",
     ],
@@ -192,6 +199,15 @@ def test_token_response_row_10(body: dict[str, Any], expected: TokenResponse) ->
     An unreadable expires_in or scope is None: they are advisory.
     """
     assert classify_token_response(200, _body(body), max_bytes=CAP) == expected
+
+
+def test_expires_in_past_the_int_limit_is_unreadable() -> None:
+    """Test a digit string longer than int() reads is None, not a ValueError."""
+    body = _body(OK | {"expires_in": "1" * 5000})
+
+    tokens = classify_token_response(200, body, max_bytes=len(body))
+
+    assert tokens == TokenResponse(access_token="at")
 
 
 def test_exactly_the_cap_passes() -> None:

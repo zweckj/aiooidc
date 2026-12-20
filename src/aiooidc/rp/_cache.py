@@ -59,18 +59,20 @@ class Cached[T]:
             try:
                 value = await self._fetch()
             except OidcTransientError:
+                # Read again: a failing fetch may have taken as long as the timeout.
+                failed_at = time.monotonic()
                 if (
                     fetched_after is not None
                     or self._entry is None
-                    or now - self._entry[1] >= ttl + max_stale
+                    or failed_at - self._entry[1] >= ttl + max_stale
                 ):
                     raise
                 _LOGGER.warning(
                     "Could not refresh the %s, using the one fetched %d seconds ago",
                     self._what,
-                    now - self._entry[1],
+                    failed_at - self._entry[1],
                 )
-                self._retry_at = now + retry_interval
+                self._retry_at = failed_at + retry_interval
                 return self._entry
             self._entry = (value, time.monotonic())
             self._retry_at = None

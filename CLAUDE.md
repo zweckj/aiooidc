@@ -15,6 +15,7 @@ uv run pytest tests/test_x.py::test_name
 uv run ruff check .
 uv run ruff format .
 uv run ty check          # covers src and tests; warnings fail
+uv run mypy              # strict, src only: applications may check with mypy
 ```
 
 ## Layout

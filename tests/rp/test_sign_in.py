@@ -39,9 +39,7 @@ def _serve_tokens(idp: FakeProvider, **claims: Any) -> None:
     )
 
 
-async def _sign_in(
-    client: RelyingParty, callback: dict[str, str], **kwargs: Any
-) -> SignIn:
+async def _sign_in(client: RelyingParty, callback: Any, **kwargs: Any) -> SignIn:
     """Complete a sign-in with the values the authorization URL was built with."""
     arguments: dict[str, Any] = {
         "state": STATE,
@@ -98,6 +96,75 @@ async def test_state_is_checked_first(
 
     assert err.value.error is None
     assert not idp.requests
+
+
+async def test_state_is_checked_before_the_issuer(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test a callback of another browser is a state error, whatever its iss."""
+    callback = {"code": "c", "state": "other", "iss": "https://evil.test"}
+
+    with pytest.raises(OidcAuthorizationResponseError, match="state"):
+        await _sign_in(rp, callback)
+
+    assert not idp.requests
+
+
+@pytest.mark.parametrize(
+    "callback",
+    [
+        {"state": [STATE], "code": "c"},
+        {"state": STATE, "code": ["c"]},
+        {"state": STATE, "iss": None, "code": "c"},
+        {"state": STATE, "error": 1},
+        {"state": STATE, "error": "e", "error_description": b"x"},
+    ],
+    ids=["state-list", "code-list", "iss-null", "error-number", "description-bytes"],
+)
+async def test_callback_values_must_be_strings(
+    rp: RelyingParty, idp: FakeProvider, callback: dict[str, Any]
+) -> None:
+    """Test a value that is not a string, as parse_qs gives, is refused up front."""
+    with pytest.raises(OidcAuthorizationResponseError, match="not a string"):
+        await _sign_in(rp, callback)
+
+    assert not idp.requests
+
+
+class _Query(dict[str, str]):
+    """A query that knows every value of a name, as a multidict does."""
+
+    def __init__(self, pairs: list[tuple[str, str]]) -> None:
+        """Keep the first value of each name, and all of them for getall."""
+        super().__init__(reversed(pairs))
+        self._pairs = pairs
+
+    def getall(self, name: str) -> list[str]:
+        """Return every value of a name."""
+        return [value for key, value in self._pairs if key == name]
+
+
+@pytest.mark.parametrize("name", ["state", "code", "iss"])
+async def test_repeated_parameter_is_refused(
+    rp: RelyingParty, idp: FakeProvider, name: str
+) -> None:
+    """Test a parameter sent twice is refused (RFC 6749 section 3.1)."""
+    pairs = [("state", STATE), ("code", "c"), ("iss", idp.issuer), (name, "evil")]
+
+    with pytest.raises(OidcAuthorizationResponseError, match="more than once"):
+        await _sign_in(rp, _Query(pairs))
+
+    assert not idp.requests
+
+
+async def test_a_multidict_with_single_values_passes(
+    rp: RelyingParty, idp: FakeProvider
+) -> None:
+    """Test a query that can list values passes when each is there once."""
+    _serve_tokens(idp)
+    query = _Query([("state", STATE), ("code", "c"), ("iss", idp.issuer)])
+
+    assert (await _sign_in(rp, query)).claims["sub"] == SUBJECT
 
 
 async def test_provider_error_is_reported(rp: RelyingParty, idp: FakeProvider) -> None:
@@ -175,8 +242,8 @@ async def test_id_token_is_verified(
 
 @pytest.mark.parametrize(
     "kwargs",
-    [{"state": ""}, {"max_age": -1}],
-    ids=["empty-state", "negative-max-age"],
+    [{"state": ""}, {"nonce": ""}, {"nonce": None}, {"max_age": -1}],
+    ids=["empty-state", "empty-nonce", "no-nonce", "negative-max-age"],
 )
 async def test_bad_arguments(
     session: ClientSession, idp: FakeProvider, kwargs: dict[str, Any]

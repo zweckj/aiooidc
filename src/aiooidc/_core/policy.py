@@ -69,8 +69,8 @@ class Curve(StrEnum):
 
 
 # RFC 7518 section 3.4: each EC algorithm signs on one curve. EdDSA is held to
-# Ed25519, the only curve with a defined hash for at_hash (SHA-512, as the
-# OpenID Connect Token Hash Algorithm Implementer's Guide records it).
+# Ed25519, whose at_hash uses SHA-512 (OpenID Connect Token Hash Algorithm
+# Implementer's Guide); Ed448 would need SHAKE256, which is not supported.
 ALGORITHM_CURVES: Final[Mapping[SigningAlgorithm, Curve]] = MappingProxyType(
     {
         SigningAlgorithm.ES256: Curve.P256,
@@ -143,6 +143,8 @@ def require_scopes(values: Collection[str]) -> tuple[str, ...]:
 
 def _signing_algorithm(name: object) -> SigningAlgorithm | None:
     """Return the member of an algorithm name, or None for any other value."""
+    if not isinstance(name, str):
+        return None
     try:
         return SigningAlgorithm(name)
     except ValueError:
