@@ -65,7 +65,9 @@ uv run mypy              # strict, src only: applications may check with mypy
 
 ## Releasing
 
-Set `version` in `pyproject.toml`, merge, then push the tag `v<version>`. The release
+Set `version` in `pyproject.toml`, run `uv lock` (CI installs with the lock file locked),
+move the `Unreleased` entries of `CHANGELOG.md` under the new version, with what a
+caller has to change for each breaking change, merge, then push the tag `v<version>`. The release
 workflow tests and builds, signs the files with sigstore and attaches them to a draft GitHub
 release. It then waits for the maintainer's approval in the `pypi` environment, uploads to
 PyPI through trusted publishing (there is no API token), and only then publishes the GitHub

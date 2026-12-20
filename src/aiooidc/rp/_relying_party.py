@@ -188,9 +188,10 @@ class RelyingParty(SessionOwner):
     async def metadata(self) -> ProviderMetadata:
         """Return the provider metadata, fetching it when the cache is cold.
 
-        A failure is not cached: the next call fetches again. While the
-        provider fails with a transient error, expired metadata is used for
-        up to ``Policy.max_stale``.
+        A failed first fetch is not cached: the next call fetches again. After
+        a transient failure to refresh, the expired metadata is used for up to
+        ``Policy.max_stale``, and no fetch is tried again before
+        ``Policy.refetch_cooldown`` has passed.
         """
         return await self._metadata.get()
 

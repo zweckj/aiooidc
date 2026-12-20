@@ -16,6 +16,9 @@ pip install aiooidc
 - Python 3.12 or newer.
 - Runtime dependencies: `aiohttp`, `cryptography`, `PyJWT[crypto]` and `yarl`.
 - Typed (`py.typed`), checked with mypy `--strict` and ty.
+- Pre-releases may break the API; the
+  [changelog](https://github.com/zweckj/aiooidc/blob/main/CHANGELOG.md) says what to
+  change.
 
 ## What it supports
 
@@ -40,14 +43,14 @@ pip install aiooidc
 ```python
 import secrets
 from collections.abc import Mapping
-from typing import Any
 
-from aiooidc.rp import OidcError, RelyingParty, generate_code_verifier
+from aiooidc.rp import OidcError, RelyingParty, SignIn, generate_code_verifier
 
 REDIRECT_URI = "https://app.example.com/auth/callback"
 
-# Without session=, the relying party opens its own aiohttp session on its first
-# request; close it with `await rp.close()`, or use `async with RelyingParty(...)`.
+# One relying party per provider, shared by the functions here and below. Without
+# session=, it opens its own aiohttp session on its first request; close it with
+# `await rp.close()`, or use `async with RelyingParty(...)`.
 rp = RelyingParty(
     issuer="https://idp.example.com",
     client_id="my-app",
@@ -71,8 +74,8 @@ async def start_sign_in(browser: dict[str, str]) -> str:
 
 async def finish_sign_in(
     browser: dict[str, str], query: Mapping[str, str]
-) -> dict[str, Any] | None:
-    """Return the ID token claims for the callback's query, such as request.query."""
+) -> SignIn | None:
+    """Complete the sign-in from the callback's query, such as request.query."""
     try:
         # Checks the state, the issuer and an error response, exchanges the
         # code and verifies the ID token. Each stored value is used once.
@@ -85,7 +88,7 @@ async def finish_sign_in(
         )
     except OidcError:
         return None  # the sign-in failed: refuse it
-    return result.claims
+    return result  # result.claims are the verified ID token claims
 ```
 
 `complete_sign_in` is the other half of `authorization_url`. Its parts stay public:
@@ -108,9 +111,10 @@ async def finish_sign_in(
 
 ## Token lifecycle
 
-Keep the claims of the sign-in and its refresh token. After a refresh, a returned
-refresh token replaces the old one (RFC 6749 section 6), and a returned ID token is held
-to the one of the sign-in.
+Keep the claims of the sign-in and its refresh token: build a `UserSession` from the
+`SignIn` that `finish_sign_in` returns, and pass the same `rp`. After a refresh, a
+returned refresh token replaces the old one (RFC 6749 section 6), and a returned ID token
+is held to the one of the sign-in.
 
 ```python
 from dataclasses import dataclass
@@ -190,29 +194,36 @@ All of them derive from `OidcError`. The fixed sets of values (`ClientAuthMethod
 `IdTokenErrorReason`, `SigningAlgorithm`, `TokenTypeHint`) are `StrEnum`s, so a member
 also equals its plain string.
 
+`finish_sign_in` from the quick start, telling the failures apart:
+
 ```python
 from collections.abc import Mapping
 
 from aiooidc.rp import (
     IdTokenErrorReason,
     OidcAuthorizationResponseError,
+    OidcError,
     OidcIdTokenError,
     OidcTransientError,
     RelyingParty,
     SignIn,
 )
 
+REDIRECT_URI = "https://app.example.com/auth/callback"
+rp = RelyingParty(issuer="https://idp.example.com", client_id="my-app")
 
-async def complete(
-    rp: RelyingParty, query: Mapping[str, str], stored: dict[str, str]
+
+async def finish_sign_in(
+    browser: dict[str, str], query: Mapping[str, str]
 ) -> SignIn | None:
+    """Complete the sign-in from the callback's query, such as request.query."""
     try:
         return await rp.complete_sign_in(
             query,
-            state=stored["state"],
-            nonce=stored["nonce"],
-            code_verifier=stored["verifier"],
-            redirect_uri=stored["redirect_uri"],
+            state=browser.pop("state"),
+            nonce=browser.pop("nonce"),
+            code_verifier=browser.pop("verifier"),
+            redirect_uri=REDIRECT_URI,
         )
     except OidcAuthorizationResponseError as err:
         if err.error == "access_denied":
@@ -225,6 +236,8 @@ async def complete(
     except OidcTransientError:
         ...  # the provider is unreachable: ask the user to try again later
         return None
+    except OidcError:
+        return None  # any other failure: refuse the sign-in
 ```
 
 ## What the application must do
@@ -248,7 +261,7 @@ application's:
 ## Protocol behavior
 
 The library separates what the standards require, what it refuses on purpose beyond them,
-and where it is lenient for compatibility. [docs/protocol-behavior.md](docs/protocol-behavior.md)
+and where it is lenient for compatibility. [docs/protocol-behavior.md](https://github.com/zweckj/aiooidc/blob/main/docs/protocol-behavior.md)
 lists every rule with the tests that prove it.
 
 ## Development
@@ -266,4 +279,4 @@ uv run mypy              # strict type check of src, as applications may run it
 
 ## Security
 
-See [SECURITY.md](SECURITY.md) for how to report a vulnerability.
+See [SECURITY.md](https://github.com/zweckj/aiooidc/blob/main/SECURITY.md) for how to report a vulnerability.
