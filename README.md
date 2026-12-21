@@ -1,6 +1,6 @@
 # aiooidc
 
-A strict, async OpenID Connect client library built on aiohttp.
+An async OpenID Connect client library built on aiohttp.
 
 `aiooidc.rp` is a relying party: it signs users in with an external OpenID Connect
 provider using the authorization code flow with PKCE. Applications rely on it to decide
