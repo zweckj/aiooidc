@@ -60,6 +60,7 @@ class Cached[T]:
                     and age < self._ttl + self._max_stale
                 ):
                     return self._entry[0]
+            _LOGGER.debug("Fetching the %s", self._what)
             try:
                 value = await self._fetch()
             except OidcTransientError:

@@ -2,6 +2,7 @@
 
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+import logging
 import time
 from typing import Any, overload
 
@@ -57,6 +58,8 @@ from aiooidc.rp._cache import Cached
 from aiooidc.rp._discovery import fetch_provider_metadata
 from aiooidc.rp._http import bearer_get, get_json, post_revocation, post_token_request
 from aiooidc.rp._session import SessionOwner
+
+_LOGGER = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, kw_only=True, slots=True)
@@ -298,6 +301,12 @@ class RelyingParty(SessionOwner):
         method = self._token_endpoint_auth_method or select_client_auth_method(
             supported, self._client_secret
         )
+        _LOGGER.debug(
+            "Authenticating the client with %s (%s; the provider advertises %s)",
+            method,
+            "configured" if self._token_endpoint_auth_method else "chosen",
+            list(supported),
+        )
         return client_auth(data, self._client_id, self._client_secret, method)
 
     async def _token_request(self, data: dict[str, str]) -> TokenResponse:
@@ -532,14 +541,23 @@ class RelyingParty(SessionOwner):
         # a regular fetch, so only refetches for unknown key ids are rate
         # limited. The cooldown starts once a refetch succeeded, so a failed
         # one does not lock out the keys of a rotation.
-        now = time.monotonic()
-        if key is None and (
-            self._jwks_refetched_at is None
-            or now - self._jwks_refetched_at >= self._policy.refetch_cooldown
-        ):
-            key = select_key(await self._keys(fetched_after=now), kid)
-            # From when the refetch ended, which may be long after it started.
-            self._jwks_refetched_at = time.monotonic()
+        if key is None:
+            now = time.monotonic()
+            last = self._jwks_refetched_at
+            cooldown = self._policy.refetch_cooldown
+            if last is not None and now - last < cooldown:
+                _LOGGER.debug(
+                    "Key id %r is not in the key set, which was fetched again"
+                    " %d seconds ago; the next refetch is allowed after %d seconds",
+                    kid,
+                    now - last,
+                    cooldown,
+                )
+            else:
+                _LOGGER.debug("Key id %r is not in the key set, fetching it again", kid)
+                key = select_key(await self._keys(fetched_after=now), kid)
+                # From when the refetch ended, which may be long after it started.
+                self._jwks_refetched_at = time.monotonic()
 
         if key is None:
             raise OidcIdTokenError(

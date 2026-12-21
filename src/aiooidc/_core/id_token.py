@@ -36,12 +36,22 @@ _TIME_CLAIMS = ("exp", "iat", "nbf", "auth_time")
 _KEPT_ON_REFRESH = ("iss", "azp")
 
 
+def offered_and_allowed(
+    advertised: Collection[str], allowed: Collection[str]
+) -> list[SigningAlgorithm]:
+    """Return the signing algorithms both the provider and the policy accept.
+
+    A provider that advertises none is taken to offer the default, RS256.
+    """
+    offered = set(advertised) or {DEFAULT_ID_TOKEN_ALGORITHM}
+    return sorted(SigningAlgorithm(name) for name in offered & set(allowed))
+
+
 def accepted_algorithms(
     advertised: Collection[str], allowed: Collection[str]
 ) -> list[SigningAlgorithm]:
-    """Return the signing algorithms accepted for ID tokens of this provider."""
-    offered = set(advertised) or {DEFAULT_ID_TOKEN_ALGORITHM}
-    if accepted := sorted(SigningAlgorithm(name) for name in offered & set(allowed)):
+    """Return the signing algorithms accepted for ID tokens; refuse none."""
+    if accepted := offered_and_allowed(advertised, allowed):
         return accepted
     raise OidcIdTokenError(
         "The provider offers no ID token signing algorithm we accept",

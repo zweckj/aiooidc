@@ -11,6 +11,7 @@ import asyncio
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from http import HTTPMethod, HTTPStatus
+import logging
 import re
 from typing import Any
 
@@ -29,6 +30,8 @@ from aiooidc._core.tokens import TokenResponse, classify_token_response
 # RFC 6749 appendix A.12: an access token is one or more of %x20-7E, and
 # RFC 6750 section 2.1 leaves the space out of a bearer credential.
 _BEARER_TOKEN = re.compile(r"[\x21-\x7e]+")
+
+_LOGGER = logging.getLogger(__name__)
 
 
 async def _read(response: ClientResponse, max_bytes: int) -> bytes:
@@ -85,14 +88,18 @@ async def _request(
                     raise_for_status=False,
                 )
             async with request as response:
+                _LOGGER.debug("%s %s: %d", method, url, response.status)
                 yield response
     except TimeoutError as err:
+        _LOGGER.debug("%s %s: timeout", method, url)
         raise OidcTransientError(
             f"Could not reach the {what} endpoint"
             if method == HTTPMethod.POST
             else f"Timeout fetching the {what}"
         ) from err
     except ClientError as err:
+        # The class only: the text of a POST error is kept out of its message.
+        _LOGGER.debug("%s %s: %s", method, url, type(err).__name__)
         raise OidcTransientError(
             f"Could not reach the {what} endpoint"
             if method == HTTPMethod.POST

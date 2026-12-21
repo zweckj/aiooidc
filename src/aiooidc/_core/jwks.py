@@ -109,6 +109,10 @@ def parse_key_set(document: Any) -> tuple[SigningKey, ...]:
             "Provider key set has no usable key",
             reason=IdTokenErrorReason.KEY_SET_INVALID,
         )
+    _LOGGER.debug(
+        "Key ids of the usable keys in the key set: %s",
+        [key.jwk.key_id for key in parsed],
+    )
     return parsed
 
 

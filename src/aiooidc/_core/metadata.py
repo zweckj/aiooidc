@@ -1,12 +1,15 @@
 """Provider metadata: the parts of a discovery document that are used."""
 
 from dataclasses import dataclass
+import logging
 from typing import Any
 
 from aiooidc._core.decoding import string_list
 from aiooidc._core.errors import OidcDiscoveryError
 from aiooidc._core.policy import PKCE_CHALLENGE_METHOD
 from aiooidc._core.urls import URL_RULE, is_endpoint_url
+
+_LOGGER = logging.getLogger(__name__)
 
 # Checked for presence before any member is read.
 _REQUIRED = ("issuer", "authorization_endpoint", "token_endpoint", "jwks_uri")
@@ -75,7 +78,14 @@ def _string_array(document: dict[str, Any], name: str) -> tuple[str, ...]:
 
 def _informational_array(document: dict[str, Any], name: str) -> tuple[str, ...]:
     """Return a list of strings the library does not use; unreadable is ()."""
-    return string_list(document.get(name)) or ()
+    if name not in document:
+        return ()
+    if (strings := string_list(document[name])) is None:
+        _LOGGER.debug(
+            "Ignoring %s of the discovery document: not a list of strings", name
+        )
+        return ()
+    return strings
 
 
 def _boolean(document: dict[str, Any], name: str) -> bool:
