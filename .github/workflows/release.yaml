@@ -54,6 +54,29 @@ jobs:
             *) echo "prerelease=false" >> "${GITHUB_OUTPUT}" ;;
           esac
       - run: uv sync
+      # PyPI never takes a version twice, and an older version than its newest
+      # would be a step back: either way the version was not bumped. Checked
+      # here, before the maintainer approves an upload that would fail.
+      - name: Check the version is newer than every version on PyPI
+        run: |
+          uv run python - "$(uv version --short)" <<'EOF'
+          import json
+          import sys
+          import urllib.request
+
+          from packaging.version import Version
+
+          version = Version(sys.argv[1])
+          url = "https://pypi.org/pypi/aiooidc/json"
+          with urllib.request.urlopen(url, timeout=30) as response:
+              released = [Version(v) for v in json.load(response)["releases"]]
+          if released and version <= max(released):
+              print(
+                  f"::error::Version {version} is not newer than {max(released)} "
+                  "on PyPI; bump the version in pyproject.toml"
+              )
+              sys.exit(1)
+          EOF
       - run: uv run ruff check .
       - run: uv run ty check
       - run: uv run pytest
