@@ -52,7 +52,7 @@ Changelog = "https://github.com/zweckj/aiooidc/releases"
 packages = ["src/aiooidc"]
 
 [tool.hatch.build.targets.sdist]
-include = ["src", "tests", "LICENSE", "README.md", "SECURITY.md"]
+include = ["src", "tests", "docs", "LICENSE", "README.md", "SECURITY.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

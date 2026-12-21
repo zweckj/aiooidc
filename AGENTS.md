@@ -65,7 +65,16 @@ uv run mypy              # strict, src only: applications may check with mypy
 
 ## Releasing
 
-Set `version` in `pyproject.toml`, merge, then push the tag `v<version>`. The release
+Set `version` in `pyproject.toml`, run `uv lock` (CI installs with the lock file locked),
+merge, then push the tag `v<version>`.
+
+The tag is annotated, and its message is the release notes in Markdown. For a
+pre-release, a sentence or two on what changed is enough. A full release lists its
+breaking changes with what a caller has to change, then what was added and fixed. There is
+no changelog file, and the notes are not generated from pull requests. Create it with
+`git tag -a --cleanup=verbatim -F notes.md v<version>`: git's default cleanup deletes
+lines that start with `#`, which are the Markdown headings. The workflow refuses a
+lightweight tag or an empty message. The release
 workflow tests and builds, signs the files with sigstore and attaches them to a draft GitHub
 release. It then waits for the maintainer's approval in the `pypi` environment, uploads to
 PyPI through trusted publishing (there is no API token), and only then publishes the GitHub

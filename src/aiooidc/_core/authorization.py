@@ -129,10 +129,9 @@ def build_authorization_url(
         **extra,
     }
     if extra_params:
-        if clashes := sorted((_RESERVED_PARAMS | params.keys()) & extra_params.keys()):
-            raise OidcConfigurationError(
-                f"extra_params must not set {', '.join(clashes)}"
-            )
+        # The callers check first, before any I/O; checked here again so this
+        # function is safe on its own. Every name set above is reserved.
+        require_extra_params(extra_params)
         params.update(extra_params)
     return str(URL(authorization_endpoint).update_query(params))
 

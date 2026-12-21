@@ -111,11 +111,13 @@ class Policy:
     """The tunables of the relying party.
 
     Every value is checked when the policy is built, and a value outside its
-    bounds raises OidcConfigurationError.
+    bounds raises OidcConfigurationError. The annotations are the API; for
+    compatibility, ``allowed_algorithms`` also takes any iterable of algorithm
+    names at runtime, which type checkers do not accept.
     """
 
-    # Can only shrink the built-in allowlist of asymmetric algorithms. Any
-    # iterable of names is accepted and stored as a frozenset of members.
+    # Can only shrink the built-in allowlist of asymmetric algorithms. Stored
+    # as a frozenset of members, whatever iterable of names was given.
     allowed_algorithms: frozenset[SigningAlgorithm] = field(
         default=frozenset(SigningAlgorithm)
     )
