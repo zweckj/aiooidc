@@ -1,5 +1,7 @@
 # aiooidc
 
+[![Conformance](https://github.com/zweckj/aiooidc/actions/workflows/conformance.yaml/badge.svg?branch=main)](https://github.com/zweckj/aiooidc/actions/workflows/conformance.yaml?query=branch%3Amain)
+
 An async OpenID Connect client library built on aiohttp.
 
 `aiooidc.rp` is a relying party: it signs users in with an external OpenID Connect
