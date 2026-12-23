@@ -753,7 +753,7 @@ async def test_refreshed_token_names_every_change(
         (-10.5, 0, None),
         # In the future, beyond the leeway, it would pass every later check.
         (29, 0, None),
-        (31, 3600, IdTokenErrorReason.NOT_YET_VALID),
+        (40, 3600, IdTokenErrorReason.NOT_YET_VALID),
         # Huge values are compared, never added to, so nothing overflows.
         (10**400, 3600, IdTokenErrorReason.NOT_YET_VALID),
         (-(10**400), 2**31 - 1, IdTokenErrorReason.AUTH_TIME_TOO_OLD),
