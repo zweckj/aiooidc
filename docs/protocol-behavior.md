@@ -63,7 +63,9 @@ relies on and is not a conformance check of the provider's document.
     [tests/rp/test_id_token.py](../tests/rp/test_id_token.py).
 14. A key set entry that holds a private key (a `d` member), or an RSA key of fewer than
     2048 bits, is ignored, with a warning; a private key is ignored before PyJWT parses
-    it. [tests/rp/test_id_token.py](../tests/rp/test_id_token.py),
+    it. An entry whose `use`, `key_ops` or `alg` is present but malformed (null, of
+    another type, or an empty `alg`) is ignored as well.
+    [tests/rp/test_id_token.py](../tests/rp/test_id_token.py),
     [tests/core/test_jwks_id_token.py](../tests/core/test_jwks_id_token.py).
 15. `aud`, `azp`, `nonce`, `exp` and `iat` are verified with a small clock-skew leeway;
     `at_hash` is verified when present, with SHA-512 for EdDSA on Ed25519. With

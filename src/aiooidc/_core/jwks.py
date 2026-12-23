@@ -37,16 +37,18 @@ class SigningKey:
 
 
 def _is_well_formed(key: Any) -> bool:
-    """Return if a JWK is an object whose optional use and key_ops are well formed.
+    """Return if a JWK is an object whose optional use, key_ops and alg are well formed.
 
-    A member set to null is malformed, not absent.
+    A member set to null is malformed, not absent. PyJWT takes an alg that is
+    empty, false or null for an absent one, which would leave the key bound to
+    no algorithm.
     """
     match key:
         case {"key_ops": key_ops} if string_list(key_ops) is None:
             return False
-        case {"use": str()}:
-            return True
-        case {"use": _}:
+        case {"use": use} if not isinstance(use, str):
+            return False
+        case {"alg": alg} if not isinstance(alg, str) or not alg:
             return False
         case dict():
             return True
