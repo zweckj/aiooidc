@@ -8,7 +8,7 @@ import jwt
 
 from aiooidc._core.decoding import string_list
 from aiooidc._core.errors import IdTokenErrorReason, OidcIdTokenError
-from aiooidc._core.policy import KeyType
+from aiooidc._core.policy import ALGORITHMS, KeyType, SigningAlgorithm
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -116,19 +116,48 @@ def parse_key_set(document: Any) -> tuple[SigningKey, ...]:
     return parsed
 
 
-def select_key(keys: tuple[SigningKey, ...], kid: Any) -> SigningKey | None:
-    """Return the key for a header kid; a set of one key does not have to label it."""
+def _is_for_signatures(key: SigningKey) -> bool:
+    """Return if the provider published a key for verifying signatures."""
+    match key.raw:
+        case {"use": use} if use != "sig":
+            return False
+        case {"key_ops": key_ops} if "verify" not in key_ops:
+            return False
+        case _:
+            return True
+
+
+def _fits(key: SigningKey, algorithm: SigningAlgorithm) -> bool:
+    """Return if a key can have signed an ID token with an algorithm."""
+    spec = ALGORITHMS[algorithm]
+    if key.jwk.key_type != spec.key_type:
+        return False
+    if spec.curve is not None and key.raw.get("crv") != spec.curve:
+        return False
+    if (declared := key.raw.get("alg")) and declared != algorithm:
+        return False
+    return _is_for_signatures(key)
+
+
+def select_key(
+    keys: tuple[SigningKey, ...], kid: Any, algorithm: SigningAlgorithm
+) -> SigningKey | None:
+    """Return the key for a header kid.
+
+    A token without one is only verified when a single key can be meant: the
+    only key of the set, or the only one that fits the algorithm.
+    """
     if kid is not None:
         return next((key for key in keys if key.jwk.key_id == kid), None)
-    return keys[0] if len(keys) == 1 else None
+    if len(keys) == 1:
+        return keys[0]
+    fitting = [key for key in keys if _fits(key, algorithm)]
+    return fitting[0] if len(fitting) == 1 else None
 
 
 def check_key_use(key: SigningKey, kid: Any) -> None:
     """Refuse a key the provider did not publish for verifying signatures."""
-    raw = key.raw
-    if ("use" in raw and raw["use"] != "sig") or (
-        "key_ops" in raw and "verify" not in raw["key_ops"]
-    ):
+    if not _is_for_signatures(key):
         raise OidcIdTokenError(
             f"Key {kid!r} is not published for verifying signatures",
             reason=IdTokenErrorReason.KEY_NOT_FOR_SIGNATURES,

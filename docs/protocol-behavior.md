@@ -57,6 +57,9 @@ relies on and is not a conformance check of the provider's document.
     header's algorithm by the library itself, whatever the PyJWT version: its key type
     fits, an EC key is on the algorithm's curve, an EdDSA key is on Ed25519, and a key
     that declares an algorithm declares that one. A token with a `crit` header is refused.
+    A token without a `kid` is verified only when one key can be meant: the only key of the
+    set, or the only one that fits. When several fit it is refused, never tried against each.
+    [tests/core/test_jwks_id_token.py](../tests/core/test_jwks_id_token.py),
     [tests/rp/test_id_token.py](../tests/rp/test_id_token.py).
 14. A key set entry that holds a private key (a `d` member), or an RSA key of fewer than
     2048 bits, is ignored, with a warning; a private key is ignored before PyJWT parses
