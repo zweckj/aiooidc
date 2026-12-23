@@ -545,10 +545,43 @@ def write_logs(runs: list[PlanRun], directory: Path) -> None:
             (folder / f"{result.module}.log").write_text("\n".join(result.log) + "\n")
 
 
+def write_summary(runs: list[PlanRun], path: Path) -> None:
+    """Append the results to a file as Markdown, one table per plan."""
+
+    def row(*cells: str) -> str:
+        escaped = (" ".join(cell.split()).replace("|", "\\|") for cell in cells)
+        return f"| {' | '.join(escaped)} |"
+
+    results = [result for run in runs for result in run.results]
+    passed = sum(result.passed for result in results)
+    left_out = sum(len(run.left_out) for run in runs)
+    lines = [
+        "## OpenID conformance",
+        "",
+        f"{passed} of {len(results)} modules passed, {left_out} not run",
+    ]
+    for run in runs:
+        lines += ["", f"### {run.title}", ""]
+        lines += [row("", "Module", "Suite", "Library", "Notes"), row(*["---"] * 5)]
+        for result in run.results:
+            notes = list(result.problems)
+            if not result.passed:
+                expected = EXPECTED.get(result.module, "unknown, add it to EXPECTED")
+                notes.insert(0, f"expected: {expected}")
+            mark = "✅" if result.passed else "❌"
+            lines.append(
+                row(mark, result.module, result.suite, result.library, "; ".join(notes))
+            )
+        lines += [row("⏭️", name, "not run", "", why) for name, why in run.left_out]
+    with path.open("a", encoding="utf-8") as file:
+        file.write("\n".join(lines) + "\n")
+
+
 def main() -> int:
     """Run the plans and return the exit status."""
     parser = argparse.ArgumentParser(description="Run the OpenID conformance plans.")
     parser.add_argument("--logs", type=Path, help="write one log per module here")
+    parser.add_argument("--summary", type=Path, help="append Markdown tables here")
     arguments = parser.parse_args()
 
     handler = _ModuleLogHandler()
@@ -562,6 +595,8 @@ def main() -> int:
     runs = asyncio.run(run_all())
     if arguments.logs is not None:
         write_logs(runs, arguments.logs)
+    if arguments.summary is not None:
+        write_summary(runs, arguments.summary)
     return 0 if report(runs) else 1
 
 
