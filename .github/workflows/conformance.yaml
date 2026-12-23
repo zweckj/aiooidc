@@ -1,4 +1,4 @@
-name: Conformance
+name: OpenID conformance
 
 # Runs the OpenID Foundation's relying party tests against the library. The
 # release workflow calls it, and a release goes no further when it fails. It is

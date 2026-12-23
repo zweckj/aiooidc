@@ -68,7 +68,7 @@ uv run mypy              # strict, src only: applications may check with mypy
 `tests/conformance/` runs the OpenID Foundation's relying party tests against the library,
 with their suite in Docker; the docstring of `run.py` says how to start it. It runs before every
 release and not in CI. For a change to the protocol behaviour, run it locally or start the
-Conformance workflow for the branch: `gh workflow run conformance.yaml --ref <branch>`.
+OpenID conformance workflow for the branch: `gh workflow run conformance.yaml --ref <branch>`.
 
 ## Releasing
 
