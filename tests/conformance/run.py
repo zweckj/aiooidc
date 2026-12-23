@@ -14,9 +14,10 @@ since a refusal for the wrong reason would satisfy the suite too.
 
 import argparse
 import asyncio
-from collections.abc import Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from contextvars import ContextVar
 from dataclasses import dataclass, field
+from enum import StrEnum
 import json
 import logging
 from pathlib import Path
@@ -48,8 +49,34 @@ READY_TIMEOUT: Final = 90
 MODULE_TIMEOUT: Final = 20
 CONCURRENT_MODULES: Final = 12
 
-# The results the certification program accepts; FAILED and INTERRUPTED are not.
-ACCEPTED: Final = frozenset({"PASSED", "REVIEW", "WARNING", "SKIPPED"})
+
+class Verdict(StrEnum):
+    """The results of a finished module that the certification program accepts."""
+
+    PASSED = "PASSED"
+    REVIEW = "REVIEW"
+    WARNING = "WARNING"
+    SKIPPED = "SKIPPED"
+
+
+class ModuleState(StrEnum):
+    """The states of a module that the runner waits for."""
+
+    WAITING = "WAITING"
+    FINISHED = "FINISHED"
+    INTERRUPTED = "INTERRUPTED"
+
+
+class Objection(StrEnum):
+    """The results of a log entry that say what the suite objected to."""
+
+    FAILURE = "FAILURE"
+    WARNING = "WARNING"
+    INTERRUPTED = "INTERRUPTED"
+
+
+# What the suite's result is when the runner could not get one.
+NO_VERDICT: Final = "no result"
 
 SIGNED_IN: Final = "signed in"
 
@@ -145,7 +172,6 @@ PLANS: Final = (
 class Result:
     """How one module ended, for the suite and for the library."""
 
-    plan: str
     module: str
     suite: str
     library: str
@@ -155,7 +181,16 @@ class Result:
     @property
     def passed(self) -> bool:
         """Return if the suite accepts it and the library ended it as expected."""
-        return self.suite in ACCEPTED and self.library == EXPECTED[self.module]
+        return self.suite in set(Verdict) and self.library == EXPECTED.get(self.module)
+
+
+@dataclass(frozen=True, slots=True)
+class PlanRun:
+    """The results of a plan, and the modules left out of it with the reason."""
+
+    title: str
+    results: list[Result]
+    left_out: list[tuple[str, str]]
 
 
 # The log lines of the module the current task runs.
@@ -264,6 +299,19 @@ class Application:
         await self._userinfo(sign_in, tokens.access_token)
 
 
+async def until_ready[T](attempt: Callable[[], Awaitable[T]]) -> T:
+    """Repeat an attempt to reach the suite, which takes a while to start."""
+    deadline = time.monotonic() + READY_TIMEOUT
+    while True:
+        try:
+            return await attempt()
+        # A refused connection, a failed handshake and a timeout are OSErrors.
+        except (OSError, ClientError, RuntimeError):
+            if time.monotonic() > deadline:
+                raise
+        await asyncio.sleep(1)
+
+
 class Suite:
     """The API of the conformance suite."""
 
@@ -289,16 +337,9 @@ class Suite:
                 )
             return await response.json()
 
-    async def wait_until_ready(self) -> str:
-        """Wait for the suite to start, and return its version."""
-        deadline = time.monotonic() + READY_TIMEOUT
-        while True:
-            try:
-                return str((await self._call("GET", "server"))["version"])
-            except (ClientError, RuntimeError):
-                if time.monotonic() > deadline:
-                    raise
-            await asyncio.sleep(1)
+    async def version(self) -> str:
+        """Return the version of the suite."""
+        return str((await self._call("GET", "server"))["version"])
 
     async def create_plan(self, plan: Plan, client: Mapping[str, str]) -> Any:
         """Create a test plan for one client."""
@@ -321,18 +362,18 @@ class Suite:
         if module.get("variant"):
             query["variant"] = json.dumps(module["variant"])
         module_id = (await self._call("POST", "runner", **query))["id"]
-        await self.wait_for(module_id, "WAITING")
+        await self.wait_for(module_id, ModuleState.WAITING)
         exposed = (await self._call("GET", f"runner/{module_id}"))["exposed"]
         return str(module_id), str(exposed["issuer"])
 
-    async def wait_for(self, module_id: str, state: str) -> None:
+    async def wait_for(self, module_id: str, state: ModuleState) -> None:
         """Wait until a module is in a state, or was interrupted."""
         async with asyncio.timeout(MODULE_TIMEOUT):
             while True:
                 answer = await self._call(
                     "GET",
                     f"runner/{module_id}/wait-state",
-                    states=f"{state},INTERRUPTED",
+                    states=f"{state},{ModuleState.INTERRUPTED}",
                     timeoutMs="10000",
                 )
                 if answer.get("state"):
@@ -344,9 +385,9 @@ class Suite:
         problems = tuple(
             f"{entry['result']}: {entry.get('src')}: {entry.get('msg')}"
             for entry in await self._call("GET", f"log/{module_id}")
-            if entry.get("result") in {"FAILURE", "WARNING", "INTERRUPTED"}
+            if entry.get("result") in set(Objection)
         )
-        if info["status"] != "FINISHED":
+        if info["status"] != ModuleState.FINISHED:
             return str(info["status"]), problems
         return str(info["result"]), problems
 
@@ -354,15 +395,15 @@ class Suite:
 async def run_module(
     session: ClientSession,
     suite: Suite,
-    plan: Plan,
     module: Any,
     *,
     plan_id: str,
     client: Mapping[str, str],
-) -> Result:
-    """Run one module with a relying party of its own."""
-    log: list[str] = []
-    _module_log.set(log)
+) -> tuple[str, str, tuple[str, ...]]:
+    """Run one module with a relying party of its own.
+
+    Return its result, how the library ended it and what the suite objected to.
+    """
     module_id, issuer = await suite.start(plan_id, module)
     name = module["testModule"]
     _LOGGER.info("Module %s (%s), issuer %s", name, module_id, issuer)
@@ -387,16 +428,27 @@ async def run_module(
         library = SIGNED_IN
         _LOGGER.info("Completed")
     try:
-        await suite.wait_for(module_id, "FINISHED")
+        await suite.wait_for(module_id, ModuleState.FINISHED)
     except TimeoutError:
         _LOGGER.info("The module did not finish")
     verdict, problems = await suite.result(module_id)
-    return Result(plan.title, name, verdict, library, problems, tuple(log))
+    return verdict, library, problems
+
+
+def why_left_out(module: str, client: Mapping[str, str]) -> str | None:
+    """Return why a module can't be run for a client, or None to run it."""
+    # Always client_secret_basic.
+    if (
+        module == "oidcc-client-test-client-secret-basic"
+        and "client_secret" not in client
+    ):
+        return "a public client has no secret"
+    return UNSUPPORTED.get(module)
 
 
 async def run_plan(
     session: ClientSession, suite: Suite, plan: Plan, slots: asyncio.Semaphore
-) -> list[Result]:
+) -> PlanRun:
     """Run every module of a plan that the library has the feature for."""
     client = {"client_id": "aiooidc", "redirect_uri": REDIRECT_URI}
     if plan.variant.get("client_auth_type") != "none":
@@ -405,78 +457,92 @@ async def run_plan(
     created = await suite.create_plan(plan, client)
 
     async def run(module: Any) -> Result:
+        log: list[str] = []
+        _module_log.set(log)
         async with slots:
-            return await run_module(
-                session, suite, plan, module, plan_id=created["id"], client=client
-            )
+            try:
+                verdict, library, problems = await run_module(
+                    session, suite, module, plan_id=created["id"], client=client
+                )
+            # One module that breaks must not cost the results of the others.
+            except (TimeoutError, ClientError, RuntimeError) as err:
+                _LOGGER.info("The run of the module broke", exc_info=err)
+                verdict, problems = NO_VERDICT, ()
+                library = f"harness: {type(err).__name__}: {err}"
+        return Result(module["testModule"], verdict, library, problems, tuple(log))
 
-    return await asyncio.gather(
-        *(
-            run(module)
-            for module in created["modules"]
-            if module["testModule"] not in UNSUPPORTED
-            # Always client_secret_basic, which a public client has no secret for.
-            and not (
-                "client_secret" not in client
-                and module["testModule"] == "oidcc-client-test-client-secret-basic"
-            )
-        )
-    )
+    to_run: list[Any] = []
+    left_out: list[tuple[str, str]] = []
+    for module in created["modules"]:
+        name = module["testModule"]
+        if (reason := why_left_out(name, client)) is None:
+            to_run.append(module)
+        else:
+            left_out.append((name, reason))
+    results = await asyncio.gather(*(run(module) for module in to_run))
+    return PlanRun(plan.title, results, left_out)
 
 
-def suite_tls() -> ssl.SSLContext:
+async def suite_tls() -> ssl.SSLContext:
     """Return a TLS context that trusts exactly the certificate of the local suite.
 
     It is self-signed and does not name its host, so the host is not checked.
     """
-    context = ssl.create_default_context(
-        cadata=ssl.get_server_certificate((HOST, PORT))
+    certificate = await asyncio.to_thread(
+        ssl.get_server_certificate, (HOST, PORT), timeout=5
     )
+    context = ssl.create_default_context(cadata=certificate)
     context.check_hostname = False
     return context
 
 
-async def run_all() -> list[Result]:
+async def run_all() -> list[PlanRun]:
     """Run every plan."""
     async with ClientSession(
-        connector=TCPConnector(ssl=await asyncio.to_thread(suite_tls)),
+        connector=TCPConnector(ssl=await until_ready(suite_tls)),
         timeout=ClientTimeout(total=30),
     ) as session:
         suite = Suite(session)
-        version = await suite.wait_until_ready()
+        version = await until_ready(suite.version)
         sys.stdout.write(f"Conformance suite {version}\n")
         slots = asyncio.Semaphore(CONCURRENT_MODULES)
-        plans = await asyncio.gather(
+        return await asyncio.gather(
             *(run_plan(session, suite, plan, slots) for plan in PLANS)
         )
-    return [result for results in plans for result in results]
 
 
-def report(results: list[Result]) -> bool:
-    """Print the results; return if every module passed."""
-    plan = ""
-    for result in results:
-        if result.plan != plan:
-            plan = result.plan
-            sys.stdout.write(f"\n{plan}\n")
-        mark = "ok  " if result.passed else "FAIL"
-        name = result.module.removeprefix("oidcc-client-")
-        sys.stdout.write(f"  {mark} {name:48} {result.suite:12} {result.library}\n")
-        if not result.passed:
-            sys.stdout.write(f"       expected: {EXPECTED[result.module]}\n")
-        for problem in result.problems:
-            sys.stdout.write(f"       {problem}\n")
+def report(runs: list[PlanRun]) -> bool:
+    """Print the results; return if every module that was run passed."""
+    for run in runs:
+        sys.stdout.write(f"\n{run.title}\n")
+        for result in run.results:
+            mark = "ok  " if result.passed else "FAIL"
+            name = result.module.removeprefix("oidcc-client-")
+            sys.stdout.write(f"  {mark} {name:48} {result.suite:12} {result.library}\n")
+            if not result.passed:
+                expected = EXPECTED.get(result.module, "unknown, add it to EXPECTED")
+                sys.stdout.write(f"       expected: {expected}\n")
+            for problem in result.problems:
+                sys.stdout.write(f"       {problem}\n")
+        for module, reason in run.left_out:
+            name = module.removeprefix("oidcc-client-")
+            sys.stdout.write(f"  --   {name:48} {'not run':12} {reason}\n")
+    results = [result for run in runs for result in run.results]
     passed = sum(result.passed for result in results)
-    sys.stdout.write(f"\n{passed} of {len(results)} modules passed\n")
+    left_out = sum(len(run.left_out) for run in runs)
+    sys.stdout.write(
+        f"\n{passed} of {len(results)} modules passed, {left_out} not run\n"
+    )
     return passed == len(results)
 
 
-def write_logs(results: list[Result], directory: Path) -> None:
+def write_logs(runs: list[PlanRun], directory: Path) -> None:
     """Write the log of each module, named as a certification package wants it."""
-    for result in results:
-        folder = directory / result.plan.lower().replace(", ", "-").replace(" ", "-")
+    for run in runs:
+        folder = directory / run.title.lower().replace(", ", "-").replace(" ", "-")
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{result.module}.log").write_text("\n".join(result.log) + "\n")
+        for result in run.results:
+            (folder / f"{result.module}.log").write_text("\n".join(result.log) + "\n")
 
 
 def main() -> int:
@@ -493,10 +559,10 @@ def main() -> int:
     logger.addHandler(handler)
     logger.setLevel(logging.DEBUG)
 
-    results = asyncio.run(run_all())
+    runs = asyncio.run(run_all())
     if arguments.logs is not None:
-        write_logs(results, arguments.logs)
-    return 0 if report(results) else 1
+        write_logs(runs, arguments.logs)
+    return 0 if report(runs) else 1
 
 
 if __name__ == "__main__":
