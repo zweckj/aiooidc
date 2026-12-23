@@ -1,0 +1,42 @@
+name: Conformance
+
+# Runs the OpenID Foundation's relying party tests against the library. The
+# release workflow calls it, and a release goes no further when it fails. It is
+# not part of CI; start it by hand to check a branch.
+on:
+  workflow_call:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  UV_LOCKED: "1"
+
+jobs:
+  conformance:
+    name: OpenID conformance suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          python-version: "3.12"
+          enable-cache: false
+      - run: uv sync
+      - name: Start the suite
+        run: docker compose -f tests/conformance/compose.yml up -d --quiet-pull
+      # Waits for the suite to be ready by itself.
+      - run: uv run python -m tests.conformance.run --logs conformance-logs
+      - name: Show the log of the suite
+        if: failure()
+        run: docker compose -f tests/conformance/compose.yml logs --tail 200
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: conformance-logs
+          path: conformance-logs/
+          if-no-files-found: ignore

@@ -4,7 +4,7 @@ name: Release
 # message is the release notes in Markdown (git tag -a --cleanup=verbatim -F
 # notes.md vX.Y.Z; the default cleanup deletes lines that start with "#"):
 #
-#   1. test and build;
+#   1. test and build, and run the OpenID conformance suite;
 #   2. sign the files with sigstore and attach them to a *draft* GitHub release;
 #   3. wait for the maintainer's approval in the "pypi" environment, then upload
 #      to PyPI (trusted publishing: no API token, and the upload carries a
@@ -89,9 +89,13 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  conformance:
+    name: Conformance
+    uses: ./.github/workflows/conformance.yaml
+
   draft:
     name: Sign and draft the GitHub release
-    needs: build
+    needs: [build, conformance]
     runs-on: ubuntu-latest
     permissions:
       contents: write # create the draft release

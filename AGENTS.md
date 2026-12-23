@@ -63,6 +63,13 @@ uv run mypy              # strict, src only: applications may check with mypy
 - The session mock contract (`docs/protocol-behavior.md`, rule 29) is a public guarantee:
   use no other part of aiohttp's session or response API.
 
+## Conformance
+
+`tests/conformance/` runs the OpenID Foundation's relying party tests against the library,
+with their suite in Docker; the docstring of `run.py` says how to start it. It runs before every
+release and not in CI. For a change to the protocol behaviour, run it locally or start the
+Conformance workflow for the branch: `gh workflow run conformance.yaml --ref <branch>`.
+
 ## Releasing
 
 Set `version` in `pyproject.toml`, run `uv lock` (CI installs with the lock file locked),
@@ -75,10 +82,10 @@ no changelog file, and the notes are not generated from pull requests. Create it
 `git tag -a --cleanup=verbatim -F notes.md v<version>`: git's default cleanup deletes
 lines that start with `#`, which are the Markdown headings. The workflow refuses a
 lightweight tag or an empty message. The release
-workflow tests and builds, signs the files with sigstore and attaches them to a draft GitHub
-release. It then waits for the maintainer's approval in the `pypi` environment, uploads to
-PyPI through trusted publishing (there is no API token), and only then publishes the GitHub
-release.
+workflow tests and builds, and runs the OpenID conformance suite. It then signs the files
+with sigstore and attaches them to a draft GitHub release, waits for the maintainer's
+approval in the `pypi` environment, uploads to PyPI through trusted publishing (there is no
+API token), and only then publishes the GitHub release.
 
 Releases are immutable: once published, the files and the tag of a release can never change,
 and the tag name can never be used again. A run that fails before the PyPI upload can be
