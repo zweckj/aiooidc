@@ -583,12 +583,19 @@ class RelyingParty(SessionOwner):
         """Return the key for a key id, refetching the key set if needed."""
         key = select_key(await self._keys(), kid, algorithm)
         if key is None:
-            _LOGGER.debug("Key id %r is not in the cached key set", kid)
+            _LOGGER.debug(
+                "The cached key set has no single key for key id %r and algorithm %s",
+                kid,
+                algorithm.value,
+            )
             if (keys := await self._refetched_keys()) is not None:
                 key = select_key(keys, kid, algorithm)
         if key is None:
             raise OidcIdTokenError(
-                f"No key {kid!r} in the provider key set",
+                f"No key {kid!r} in the provider key set"
+                if kid is not None
+                else "ID token names no key, and no single key of the provider"
+                f" key set fits algorithm {algorithm.value!r}",
                 reason=IdTokenErrorReason.UNKNOWN_KEY,
             )
         check_key_use(key, kid)
