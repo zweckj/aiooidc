@@ -124,6 +124,8 @@ async def test_verify_id_token_rejects_foreign_signature(
         await verify(rp, make_id_token(idp.issuer, key=other_rsa_key()))
 
     assert err.value.reason is IdTokenErrorReason.INVALID_SIGNATURE
+    # The token names its key, so the key set is not fetched again.
+    assert len(idp.requests_to("/jwks")) == 1
 
 
 async def test_verify_id_token_rejects_symmetric_algorithm(
@@ -1072,6 +1074,154 @@ async def test_token_without_kid_and_several_fitting_keys(
         await verify(client, make_id_token(provider.issuer, headers={}))
 
     assert err.value.reason is IdTokenErrorReason.UNKNOWN_KEY
+
+
+def _rotated_jwk(**members: Any) -> dict[str, Any]:
+    """Return the unlabelled RSA key a provider rotated to."""
+    return public_jwk(other_rsa_key()) | members
+
+
+def _rotated_token(issuer: str, **claims: Any) -> str:
+    """Return a token without kid, signed with the key the provider rotated to."""
+    return make_id_token(issuer, key=other_rsa_key(), headers={}, **claims)
+
+
+@pytest.mark.parametrize(
+    "others", [[], ["ES256"]], ids=["only-key", "only-fitting-key"]
+)
+async def test_token_without_kid_finds_a_rotated_key(
+    session: ClientSession, provider: FakeProvider, others: list[str]
+) -> None:
+    """Test a rotated key is found for a token that does not name its key."""
+    other_keys = [jwk(algorithm, kid=None) for algorithm in others]
+    client = _client_with_jwk(session, provider, jwk(kid=None), *other_keys)
+    await verify(client, make_id_token(provider.issuer, headers={}))
+    provider.serve_keys(_rotated_jwk(), *other_keys)
+
+    claims = await verify(client, _rotated_token(provider.issuer))
+
+    assert claims["sub"] == SUBJECT
+    assert len(provider.requests_to("/jwks")) == 2
+
+
+async def test_token_without_kid_finds_a_rotated_key_of_another_type(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test the only key of the set may be replaced by one of another type."""
+    client = _client_with_jwk(
+        session,
+        provider,
+        jwk(kid=None),
+        id_token_signing_alg_values_supported=["RS256", "ES256"],
+    )
+    await verify(client, make_id_token(provider.issuer, headers={}))
+    provider.serve_keys(jwk("ES256", kid=None))
+
+    claims = await verify(
+        client, make_id_token(provider.issuer, algorithm="ES256", headers={})
+    )
+
+    assert claims["sub"] == SUBJECT
+
+
+async def test_bad_signatures_without_kid_refetch_once_per_window(
+    session: ClientSession, provider: FakeProvider, clock: Clock
+) -> None:
+    """Test forged tokens without kid can't make the client hammer the provider."""
+    client = _client_with_jwk(session, provider, jwk(kid=None))
+    await verify(client, make_id_token(provider.issuer, headers={}))
+    forged = _rotated_token(provider.issuer)
+
+    for _ in range(3):
+        with pytest.raises(OidcIdTokenError) as err:
+            await verify(client, forged)
+        assert err.value.reason is IdTokenErrorReason.INVALID_SIGNATURE
+    assert len(provider.requests_to("/jwks")) == 2
+
+    # An unknown key id is held to the same window.
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(client, make_id_token(provider.issuer, headers={"kid": "bogus"}))
+    assert err.value.reason is IdTokenErrorReason.UNKNOWN_KEY
+    assert len(provider.requests_to("/jwks")) == 2
+
+    clock.tick(client.policy.refetch_cooldown)
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(client, forged)
+    assert err.value.reason is IdTokenErrorReason.INVALID_SIGNATURE
+    assert len(provider.requests_to("/jwks")) == 3
+
+
+async def test_token_without_kid_refetches_only_for_its_key(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a token its key verifies does not make the key set be fetched again."""
+    client = _client_with_jwk(session, provider, jwk(kid=None))
+
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(
+            client, make_id_token(provider.issuer, headers={}, nonce="another")
+        )
+
+    assert err.value.reason is IdTokenErrorReason.NONCE_MISMATCH
+    assert len(provider.requests_to("/jwks")) == 1
+
+
+async def test_token_without_kid_and_several_rotated_keys(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a refetched key set that still selects no single key changes nothing."""
+    client = _client_with_jwk(session, provider, jwk(kid=None))
+    await verify(client, make_id_token(provider.issuer, headers={}))
+    provider.serve_keys(_rotated_jwk(), jwk(kid=None))
+
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(client, _rotated_token(provider.issuer))
+
+    assert err.value.reason is IdTokenErrorReason.INVALID_SIGNATURE
+
+
+async def test_rotated_key_without_kid_is_verified_like_any_other(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test the claims and the key use still count after a rotation."""
+    client = _client_with_jwk(session, provider, jwk(kid=None))
+    await verify(client, make_id_token(provider.issuer, headers={}))
+    provider.serve_keys(_rotated_jwk())
+
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(client, _rotated_token(provider.issuer, nonce="another"))
+    assert err.value.reason is IdTokenErrorReason.NONCE_MISMATCH
+
+
+async def test_rotated_key_without_kid_must_be_for_signatures(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a key rotated to is refused when it is not published for verifying."""
+    client = _client_with_jwk(session, provider, jwk(kid=None))
+    await verify(client, make_id_token(provider.issuer, headers={}))
+    provider.serve_keys(_rotated_jwk(use="enc"))
+
+    with pytest.raises(OidcIdTokenError) as err:
+        await verify(client, _rotated_token(provider.issuer))
+
+    assert err.value.reason is IdTokenErrorReason.KEY_NOT_FOR_SIGNATURES
+
+
+async def test_failed_refetch_for_a_rotated_key_without_kid(
+    session: ClientSession, provider: FakeProvider, clock: Clock
+) -> None:
+    """Test a failed refetch is raised as it is and starts no cooldown."""
+    client = _client_with_jwk(session, provider, jwk(kid=None))
+    await verify(client, make_id_token(provider.issuer, headers={}))
+    provider.reply("GET", "/jwks", Reply(status=503))
+    token = _rotated_token(provider.issuer)
+
+    with pytest.raises(OidcTransientError):
+        await verify(client, token)
+    provider.serve_keys(_rotated_jwk())
+    clock.tick(1)
+
+    assert (await verify(client, token))["sub"] == SUBJECT
 
 
 async def test_key_with_a_non_string_kid_is_kept(

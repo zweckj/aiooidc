@@ -85,7 +85,11 @@ relies on and is not a conformance check of the provider's document.
     [tests/rp/test_id_token.py](../tests/rp/test_id_token.py),
     [tests/rp/test_userinfo_revocation.py](../tests/rp/test_userinfo_revocation.py).
 21. An unknown key id triggers one key set refetch per cooldown window, so a forged `kid`
-    cannot hammer the provider; the window starts once a refetch succeeded.
+    cannot hammer the provider; the window starts once a refetch succeeded. A token
+    without a `kid` shares that window: a refetch when no single key fits it, and one when
+    the key it selects does not verify its signature or is of another type, since a
+    rotated key is not noticed as unknown. It is then verified once more, and only with
+    a different key.
     [tests/rp/test_id_token.py](../tests/rp/test_id_token.py).
 22. The discovery document and the key set are cached on the monotonic clock. While the
     provider fails with a transient error, an expired one is used for up to
