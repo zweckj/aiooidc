@@ -45,6 +45,7 @@ from aiooidc._core.policy import (
     DEFAULT_POLICY,
     DISCOVERY_PATH,
     Policy,
+    SigningAlgorithm,
 )
 from aiooidc._core.tokens import (
     GrantType,
@@ -498,7 +499,7 @@ class RelyingParty(SessionOwner):
             self._policy.allowed_algorithms,
         )
         algorithm, kid = read_header(id_token, accepted)
-        key = await self._signing_key(kid)
+        key = await self._signing_key(kid, algorithm)
         return verify_id_token(
             id_token,
             algorithm=algorithm,
@@ -533,9 +534,9 @@ class RelyingParty(SessionOwner):
         """Return the cached key set, fetching it when needed."""
         return await self._jwks.get(fetched_after=fetched_after)
 
-    async def _signing_key(self, kid: Any) -> SigningKey:
+    async def _signing_key(self, kid: Any, algorithm: SigningAlgorithm) -> SigningKey:
         """Return the key for a key id, refetching the key set if needed."""
-        key = select_key(await self._keys(), kid)
+        key = select_key(await self._keys(), kid, algorithm)
 
         # An unknown key id usually means rotation, which may come right after
         # a regular fetch, so only refetches for unknown key ids are rate
@@ -555,7 +556,7 @@ class RelyingParty(SessionOwner):
                 )
             else:
                 _LOGGER.debug("Key id %r is not in the key set, fetching it again", kid)
-                key = select_key(await self._keys(fetched_after=now), kid)
+                key = select_key(await self._keys(fetched_after=now), kid, algorithm)
                 # From when the refetch ended, which may be long after it started.
                 self._jwks_refetched_at = time.monotonic()
 

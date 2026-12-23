@@ -1051,11 +1051,22 @@ async def test_token_without_kid_uses_the_only_key(
     assert claims["sub"] == SUBJECT
 
 
-async def test_token_without_kid_and_several_keys(
+async def test_token_without_kid_uses_the_only_fitting_key(
     session: ClientSession, provider: FakeProvider
 ) -> None:
-    """Test a token without kid matches no key when the set holds several."""
-    client = _client_with_jwk(session, provider, jwk(), jwk("ES256", kid="ec"))
+    """Test keys that do not fit the token's algorithm do not make it ambiguous."""
+    client = _client_with_jwk(session, provider, jwk("ES256", kid=None), jwk(kid=None))
+
+    claims = await verify(client, make_id_token(provider.issuer, headers={}))
+
+    assert claims["sub"] == SUBJECT
+
+
+async def test_token_without_kid_and_several_fitting_keys(
+    session: ClientSession, provider: FakeProvider
+) -> None:
+    """Test a token without kid is refused when several keys fit its algorithm."""
+    client = _client_with_jwk(session, provider, jwk(), jwk(kid="other"))
 
     with pytest.raises(OidcIdTokenError) as err:
         await verify(client, make_id_token(provider.issuer, headers={}))

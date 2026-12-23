@@ -103,15 +103,56 @@ def test_malformed_key_is_logged_without_its_content(
 
 
 def test_select_key() -> None:
-    """Test selection by kid, and the single key for a token without kid."""
+    """Test selection by kid."""
     first, second = _key(jwk(kid="a")), _key(jwk(kid="b"))
 
-    assert select_key((first, second), "b") is second
-    assert select_key((first, second), "c") is None
-    assert select_key((first, second), None) is None
-    assert select_key((first,), None) is first
-    assert select_key((first,), ["a"]) is None
-    assert select_key((_key(jwk(kid=1)),), "1") is None
+    rs256 = SigningAlgorithm.RS256
+    assert select_key((first, second), "b", rs256) is second
+    assert select_key((first, second), "c", rs256) is None
+    assert select_key((first,), ["a"], rs256) is None
+    assert select_key((_key(jwk(kid=1)),), "1", rs256) is None
+
+
+def test_select_key_without_kid_takes_the_only_key() -> None:
+    """Test the only key of a set is meant, even if a later check refuses it."""
+    key = _key(jwk("ES256"))
+
+    assert select_key((key,), None, SigningAlgorithm.RS256) is key
+
+
+@pytest.mark.parametrize(
+    "other",
+    [
+        jwk("ES256"),
+        jwk("PS256"),
+        jwk(use="enc", alg=None),
+        jwk(use=None, alg=None, key_ops=["encrypt"]),
+    ],
+    ids=["key-type", "declared-algorithm", "use", "key-ops"],
+)
+@pytest.mark.parametrize("alg", ["RS256", None])
+def test_select_key_without_kid_takes_the_only_fitting_key(
+    other: dict[str, Any], alg: str | None
+) -> None:
+    """Test a key that cannot have signed the token does not make it ambiguous."""
+    fitting, unfit = _key(jwk(kid=None, alg=alg)), _key(other)
+
+    assert select_key((unfit, fitting), None, SigningAlgorithm.RS256) is fitting
+
+
+def test_select_key_without_kid_looks_at_the_curve() -> None:
+    """Test an EC key on another curve does not fit."""
+    p256, p384 = _key(jwk("ES256", alg=None)), _key(jwk("ES384", alg=None))
+
+    assert select_key((p256, p384), None, SigningAlgorithm.ES384) is p384
+
+
+def test_select_key_without_kid_does_not_guess() -> None:
+    """Test several fitting keys, or none, select no key."""
+    first, second = _key(jwk(kid="a")), _key(jwk(kid="b"))
+
+    assert select_key((first, second), None, SigningAlgorithm.RS256) is None
+    assert select_key((first, second), None, SigningAlgorithm.ES256) is None
 
 
 @pytest.mark.parametrize(
