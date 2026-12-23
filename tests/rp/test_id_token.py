@@ -1074,6 +1074,7 @@ async def test_token_without_kid_and_several_fitting_keys(
         await verify(client, make_id_token(provider.issuer, headers={}))
 
     assert err.value.reason is IdTokenErrorReason.UNKNOWN_KEY
+    assert "no single key" in str(err.value)
 
 
 def _rotated_jwk(**members: Any) -> dict[str, Any]:

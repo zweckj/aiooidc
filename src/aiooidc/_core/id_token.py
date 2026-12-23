@@ -14,7 +14,7 @@ from aiooidc._core.errors import (
     OidcIdTokenError,
     OidcSubjectChangedError,
 )
-from aiooidc._core.jwks import SigningKey
+from aiooidc._core.jwks import SigningKey, check_key_algorithm
 from aiooidc._core.policy import (
     ALGORITHMS,
     DEFAULT_ID_TOKEN_ALGORITHM,
@@ -302,37 +302,6 @@ def _verify_at_hash(
         )
 
 
-def _check_key(key: SigningKey, algorithm: SigningAlgorithm) -> None:
-    """Refuse a key that is not bound to the header's algorithm.
-
-    The binding is checked here rather than left to PyJWT, whose checks
-    differ between versions.
-    """
-    # PyJWT would raise TypeError for a key of another type.
-    if key.jwk.key_type != ALGORITHMS[algorithm].key_type:
-        raise OidcIdTokenError(
-            f"ID token signing key of type {key.jwk.key_type!r} does not fit"
-            f" algorithm {algorithm.value!r}",
-            reason=IdTokenErrorReason.KEY_TYPE_MISMATCH,
-        )
-    # Older PyJWT verifies with a key on any curve, newer raises InvalidKeyError.
-    # PyJWT builds the key on the curve its "crv" names.
-    if (curve := ALGORITHMS[algorithm].curve) is not None and key.raw.get(
-        "crv"
-    ) != curve:
-        raise OidcIdTokenError(
-            f"ID token signing key is not on the curve of algorithm"
-            f" {algorithm.value!r}",
-            reason=IdTokenErrorReason.KEY_TYPE_MISMATCH,
-        )
-    if (declared := key.raw.get("alg")) and declared != algorithm:
-        raise OidcIdTokenError(
-            f"ID token signing key declares algorithm {declared!r}, not"
-            f" {algorithm.value!r}",
-            reason=IdTokenErrorReason.INVALID_SIGNATURE,
-        )
-
-
 def _decode(
     id_token: str, key: Any, accepted: list[SigningAlgorithm]
 ) -> dict[str, Any]:
@@ -392,7 +361,7 @@ def verify_id_token(
     key. Without ``original_claims``, the token's nonce has to equal
     ``nonce``; with them, it is a refreshed token held to the original.
     """
-    _check_key(key, algorithm)
+    check_key_algorithm(key, algorithm)
 
     # A JWK that declares its algorithm pins verification to it. One that
     # does not would get a key-type default that rejects valid RS384/RS512.

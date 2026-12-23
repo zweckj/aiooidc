@@ -129,14 +129,41 @@ def _is_for_signatures(key: SigningKey) -> bool:
             return True
 
 
+def check_key_algorithm(key: SigningKey, algorithm: SigningAlgorithm) -> None:
+    """Refuse a key that is not bound to the header's algorithm.
+
+    The binding is checked here rather than left to PyJWT, whose checks
+    differ between versions.
+    """
+    spec = ALGORITHMS[algorithm]
+    # PyJWT would raise TypeError for a key of another type.
+    if key.jwk.key_type != spec.key_type:
+        raise OidcIdTokenError(
+            f"ID token signing key of type {key.jwk.key_type!r} does not fit"
+            f" algorithm {algorithm.value!r}",
+            reason=IdTokenErrorReason.KEY_TYPE_MISMATCH,
+        )
+    # Older PyJWT verifies with a key on any curve, newer raises InvalidKeyError.
+    # PyJWT builds the key on the curve its "crv" names.
+    if spec.curve is not None and key.raw.get("crv") != spec.curve:
+        raise OidcIdTokenError(
+            f"ID token signing key is not on the curve of algorithm"
+            f" {algorithm.value!r}",
+            reason=IdTokenErrorReason.KEY_TYPE_MISMATCH,
+        )
+    if (declared := key.raw.get("alg")) and declared != algorithm:
+        raise OidcIdTokenError(
+            f"ID token signing key declares algorithm {declared!r}, not"
+            f" {algorithm.value!r}",
+            reason=IdTokenErrorReason.INVALID_SIGNATURE,
+        )
+
+
 def _fits(key: SigningKey, algorithm: SigningAlgorithm) -> bool:
     """Return if a key can have signed an ID token with an algorithm."""
-    spec = ALGORITHMS[algorithm]
-    if key.jwk.key_type != spec.key_type:
-        return False
-    if spec.curve is not None and key.raw.get("crv") != spec.curve:
-        return False
-    if (declared := key.raw.get("alg")) and declared != algorithm:
+    try:
+        check_key_algorithm(key, algorithm)
+    except OidcIdTokenError:
         return False
     return _is_for_signatures(key)
 
