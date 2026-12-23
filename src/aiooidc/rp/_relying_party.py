@@ -62,6 +62,13 @@ from aiooidc.rp._session import SessionOwner
 
 _LOGGER = logging.getLogger(__name__)
 
+# How a token without a kid fails when the provider has replaced the key it
+# selects: the cached key does not verify it or, as the only key of the set,
+# does not fit its algorithm.
+_ROTATED_KEY_REASONS = frozenset(
+    {IdTokenErrorReason.INVALID_SIGNATURE, IdTokenErrorReason.KEY_TYPE_MISMATCH}
+)
+
 
 @dataclass(frozen=True, kw_only=True, slots=True)
 class SignIn:
@@ -145,8 +152,8 @@ class RelyingParty(SessionOwner):
             max_stale=policy.max_stale,
             retry_interval=policy.refetch_cooldown,
         )
-        # When the key set was last refetched for an unknown key id, on the
-        # monotonic clock; None before the first time.
+        # When the key set was last refetched for a key it did not have, on
+        # the monotonic clock; None before the first time.
         self._jwks_refetched_at: float | None = None
 
     @property
@@ -500,21 +507,35 @@ class RelyingParty(SessionOwner):
         )
         algorithm, kid = read_header(id_token, accepted)
         key = await self._signing_key(kid, algorithm)
-        return verify_id_token(
-            id_token,
-            algorithm=algorithm,
-            accepted=accepted,
-            key=key,
-            client_id=self._client_id,
-            issuer=self._issuer,
-            issuer_aliases=self._issuer_aliases,
-            trusted_audiences=self._trusted_audiences,
-            leeway=self._policy.leeway,
-            nonce=nonce,
-            original_claims=original_claims,
-            access_token=access_token,
-            max_age=max_age,
-        )
+
+        def verify(key: SigningKey) -> dict[str, Any]:
+            return verify_id_token(
+                id_token,
+                algorithm=algorithm,
+                accepted=accepted,
+                key=key,
+                client_id=self._client_id,
+                issuer=self._issuer,
+                issuer_aliases=self._issuer_aliases,
+                trusted_audiences=self._trusted_audiences,
+                leeway=self._policy.leeway,
+                nonce=nonce,
+                original_claims=original_claims,
+                access_token=access_token,
+                max_age=max_age,
+            )
+
+        try:
+            return verify(key)
+        except OidcIdTokenError as err:
+            # With a kid, a rotated key is noticed as unknown. Without one,
+            # the cached key is still the one selected, and only fails here.
+            if kid is not None or err.reason not in _ROTATED_KEY_REASONS:
+                raise
+            rotated = await self._rotated_key(key, algorithm)
+            if rotated is None:
+                raise
+        return verify(rotated)
 
     async def _fetch_jwks(self) -> tuple[SigningKey, ...]:
         """Fetch and parse the key set."""
@@ -534,32 +555,37 @@ class RelyingParty(SessionOwner):
         """Return the cached key set, fetching it when needed."""
         return await self._jwks.get(fetched_after=fetched_after)
 
+    async def _refetched_keys(self) -> tuple[SigningKey, ...] | None:
+        """Return the key set fetched again, or None within the cooldown.
+
+        A token that the cached key set has no key for usually means rotation,
+        which may come right after a regular fetch, so only these refetches
+        are rate limited. The cooldown starts once a refetch succeeded, so a
+        failed one does not lock out the keys of a rotation.
+        """
+        now = time.monotonic()
+        last = self._jwks_refetched_at
+        cooldown = self._policy.refetch_cooldown
+        if last is not None and now - last < cooldown:
+            _LOGGER.debug(
+                "The key set was fetched again %d seconds ago; the next refetch"
+                " is allowed after %d seconds",
+                now - last,
+                cooldown,
+            )
+            return None
+        keys = await self._keys(fetched_after=now)
+        # From when the refetch ended, which may be long after it started.
+        self._jwks_refetched_at = time.monotonic()
+        return keys
+
     async def _signing_key(self, kid: Any, algorithm: SigningAlgorithm) -> SigningKey:
         """Return the key for a key id, refetching the key set if needed."""
         key = select_key(await self._keys(), kid, algorithm)
-
-        # An unknown key id usually means rotation, which may come right after
-        # a regular fetch, so only refetches for unknown key ids are rate
-        # limited. The cooldown starts once a refetch succeeded, so a failed
-        # one does not lock out the keys of a rotation.
         if key is None:
-            now = time.monotonic()
-            last = self._jwks_refetched_at
-            cooldown = self._policy.refetch_cooldown
-            if last is not None and now - last < cooldown:
-                _LOGGER.debug(
-                    "Key id %r is not in the key set, which was fetched again"
-                    " %d seconds ago; the next refetch is allowed after %d seconds",
-                    kid,
-                    now - last,
-                    cooldown,
-                )
-            else:
-                _LOGGER.debug("Key id %r is not in the key set, fetching it again", kid)
-                key = select_key(await self._keys(fetched_after=now), kid, algorithm)
-                # From when the refetch ended, which may be long after it started.
-                self._jwks_refetched_at = time.monotonic()
-
+            _LOGGER.debug("Key id %r is not in the cached key set", kid)
+            if (keys := await self._refetched_keys()) is not None:
+                key = select_key(keys, kid, algorithm)
         if key is None:
             raise OidcIdTokenError(
                 f"No key {kid!r} in the provider key set",
@@ -567,3 +593,23 @@ class RelyingParty(SessionOwner):
             )
         check_key_use(key, kid)
         return key
+
+    async def _rotated_key(
+        self, key: SigningKey, algorithm: SigningAlgorithm
+    ) -> SigningKey | None:
+        """Return the key that replaced the one a token without kid selected.
+
+        None when the key set may not be fetched again yet, or when it still
+        selects the same key or no single one.
+        """
+        _LOGGER.debug(
+            "The cached key selected for a token without key id does not verify it"
+        )
+        keys = await self._refetched_keys()
+        if keys is None:
+            return None
+        rotated = select_key(keys, None, algorithm)
+        if rotated is None or rotated.raw == key.raw:
+            return None
+        check_key_use(rotated, None)
+        return rotated

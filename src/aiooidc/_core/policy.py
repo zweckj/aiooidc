@@ -131,9 +131,9 @@ class Policy:
     discovery_ttl: float = 3600
     # How long the key set is cached, 60 to 86400 seconds.
     jwks_ttl: float = 3600
-    # Least time between two refetches for an unknown key id, and between two
-    # attempts to refresh a cache the provider failed to answer, 1 to 3600
-    # seconds.
+    # Least time between two refetches for a key the cached key set does not
+    # have, and between two attempts to refresh a cache the provider failed to
+    # answer, 1 to 3600 seconds.
     refetch_cooldown: float = 60
     # How long past its TTL the discovery document or key set is still used
     # while the provider fails with a transient error, 0 to 604800 seconds; 0
