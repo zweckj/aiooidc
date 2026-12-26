@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "aiooidc"
-version = "0.0.1b0"
+version = "0.0.1b1"
 description = "An async OpenID Connect library built on aiohttp"
 readme = "README.md"
 license = "MIT"
