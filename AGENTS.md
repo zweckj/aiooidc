@@ -90,6 +90,3 @@ API token), and only then publishes the GitHub release.
 Releases are immutable: once published, the files and the tag of a release can never change,
 and the tag name can never be used again. A run that fails before the PyPI upload can be
 undone by deleting the draft release and the tag.
-
-Until the relying party is complete, releases are pre-releases of `0.0.1` (`0.0.1a1`, ...).
-The first full release is `0.0.1`.
