@@ -91,6 +91,11 @@ jobs:
       # Last, so the uploader it downloads runs after the files are built and
       # stored. A failure does not stop the release: pytest already enforces the
       # coverage. A tag has no branch, and the README's badge shows main.
+      # Codecov never processes an upload for the 64-character commit ids of
+      # this SHA-256 repository, so it gets the first 40 characters.
+      - name: Shorten the commit id for Codecov
+        id: commit
+        run: echo "short=${GITHUB_SHA:0:40}" >> "${GITHUB_OUTPUT}"
       - uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
         continue-on-error: true
         with:
@@ -99,6 +104,7 @@ jobs:
           files: coverage.xml
           disable_search: true
           override_branch: main
+          override_commit: ${{ steps.commit.outputs.short }}
 
   conformance:
     name: Conformance
