@@ -81,13 +81,24 @@ jobs:
           EOF
       - run: uv run ruff check .
       - run: uv run ty check
-      - run: uv run pytest
+      - run: uv run pytest --cov-report=xml
       - run: uv build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/
           if-no-files-found: error
+      # Last, so the uploader it downloads runs after the files are built and
+      # stored. A failure does not stop the release: pytest already enforces the
+      # coverage. A tag has no branch, and the README's badge shows main.
+      - uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
+        continue-on-error: true
+        with:
+          token: ${{ secrets.CODECOV_TOKEN }}
+          slug: ${{ github.repository }}
+          files: coverage.xml
+          disable_search: true
+          override_branch: main
 
   conformance:
     name: Conformance

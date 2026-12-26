@@ -52,15 +52,7 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - run: uv sync
-      - run: uv run pytest --cov-report=xml
-      # A failed upload does not fail the job: pytest already enforces the
-      # coverage, and a pull request from a fork or from Dependabot has no token.
-      - uses: codecov/codecov-action@84b928902c8a96b3233d9019a0c1384c2a593d32 # v7.2.0
-        with:
-          token: ${{ secrets.CODECOV_TOKEN }}
-          slug: ${{ github.repository }}
-          files: coverage.xml
-          disable_search: true
+      - run: uv run pytest
 
   lowest:
     name: Test (lowest supported dependencies)
