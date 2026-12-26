@@ -1,6 +1,7 @@
 # aiooidc
 
 [![OpenID conformance](https://github.com/zweckj/aiooidc/actions/workflows/conformance.yaml/badge.svg?branch=main)](https://github.com/zweckj/aiooidc/actions/workflows/conformance.yaml?query=branch%3Amain)
+[![Coverage](https://codecov.io/gh/zweckj/aiooidc/branch/main/graph/badge.svg)](https://codecov.io/gh/zweckj/aiooidc)
 
 An async OpenID Connect client library built on aiohttp.
 
